@@ -146,7 +146,7 @@ func (a *Agent) HandleMCP(ctx context.Context, grantSigned *vaultwire.Signed, ra
 				"name":    "grexie-vault",
 				"version": "1.0.0",
 			},
-			"instructions": "Grexie Vault MCP server running on your paired decrypting node. Call vault_list_identities to see available public identities, vault_request_access to request one or multiple keys grouped in a single passkey approval, vault_renew_lease to extend an active lease, and vault_get_aws_sts_credentials / vault_get_credential / vault_api_request / vault_age_decrypt once approved.",
+			"instructions": "Grexie Vault MCP server running on your paired decrypting node. Call vault_list_identities to see available public identities, vault_request_access to request one or multiple keys grouped in a single passkey approval (including kind='ssh-proxy' with target sshHost/sshUser/sshCommand/useSshConfig/proxyJump), vault_renew_lease to extend an active lease, vault_ssh_exec (or WebSocket wss://<vault>/mcp/ssh/ws) to run SSH commands directly from the decrypting node without outbound SSH on the caller, and vault_get_aws_sts_credentials / vault_get_credential / vault_api_request / vault_age_decrypt once approved.",
 		})
 	case "ping":
 		return okResp(map[string]any{})
@@ -295,6 +295,7 @@ func (a *Agent) callMCPTool(ctx context.Context, grant vaultwire.MCPGrant, name 
 			RemainingSeconds int64                   `json:"remainingSeconds"`
 			Items            []vaultwire.RequestItem `json:"items"`
 			ApprovalURL      string                  `json:"approvalUrl,omitempty"`
+			WSProxyURL       string                  `json:"wsProxyUrl,omitempty"`
 		}
 		out := []leaseSummary{}
 		for _, l := range a.leases {
@@ -325,6 +326,12 @@ func (a *Agent) callMCPTool(ctx context.Context, grant vaultwire.MCPGrant, name 
 			}
 			if status == "pending" {
 				row.ApprovalURL = a.client.Config.Server + "/app/#requests"
+			}
+			for _, it := range l.pending.Request.Items {
+				if it.Kind == "ssh-proxy" {
+					row.WSProxyURL = a.wsSSHProxyURL(l.pending.Request.Session, it.SSHHost)
+					break
+				}
 			}
 			out = append(out, row)
 		}
@@ -499,6 +506,61 @@ func (a *Agent) callMCPTool(ctx context.Context, grant vaultwire.MCPGrant, name 
 		}
 		return map[string]any{"plaintext": plain.String()}, nil
 
+	case "vault_ssh_exec":
+		if !hasScope(grant, "vault:request") {
+			return nil, errors.New("missing vault:request scope")
+		}
+		var in struct {
+			Session        string `json:"session"`
+			RequestID      string `json:"request_id"`
+			Identity       string `json:"identity"`
+			Host           string `json:"host"`
+			User           string `json:"user"`
+			Command        string `json:"command"`
+			Stdin          string `json:"stdin"`
+			TimeoutSeconds int64  `json:"timeout_seconds"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, errors.New("invalid vault_ssh_exec arguments")
+		}
+		return a.execSSHProxy(ctx, grant, in.Session, in.RequestID, in.Identity, in.Host, in.User, in.Command, in.Stdin, in.TimeoutSeconds)
+
+	case "vault_scp_upload":
+		if !hasScope(grant, "vault:request") {
+			return nil, errors.New("missing vault:request scope")
+		}
+		var in struct {
+			Session       string `json:"session"`
+			RequestID     string `json:"request_id"`
+			Identity      string `json:"identity"`
+			Host          string `json:"host"`
+			User          string `json:"user"`
+			RemotePath    string `json:"remote_path"`
+			Mode          string `json:"mode"`
+			ContentBase64 string `json:"content_base64"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, errors.New("invalid vault_scp_upload arguments")
+		}
+		return a.scpUploadSSHProxy(ctx, grant, in.Session, in.RequestID, in.Identity, in.Host, in.User, in.RemotePath, in.Mode, in.ContentBase64)
+
+	case "vault_scp_download":
+		if !hasScope(grant, "vault:request") {
+			return nil, errors.New("missing vault:request scope")
+		}
+		var in struct {
+			Session    string `json:"session"`
+			RequestID  string `json:"request_id"`
+			Identity   string `json:"identity"`
+			Host       string `json:"host"`
+			User       string `json:"user"`
+			RemotePath string `json:"remote_path"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, errors.New("invalid vault_scp_download arguments")
+		}
+		return a.scpDownloadSSHProxy(ctx, grant, in.Session, in.RequestID, in.Identity, in.Host, in.User, in.RemotePath)
+
 	case "vault_api_request":
 		if !hasScope(grant, "vault:request") {
 			return nil, errors.New("missing vault:request scope")
@@ -593,10 +655,17 @@ func (a *Agent) submitMCPBundle(ctx context.Context, grant vaultwire.MCPGrant, i
 		it.Network = strings.TrimSpace(it.Network)
 		it.Identity = strings.TrimSpace(it.Identity)
 		it.Kind = strings.TrimSpace(it.Kind)
+		it.SSHHost = strings.TrimSpace(it.SSHHost)
+		it.SSHUser = strings.TrimSpace(it.SSHUser)
+		it.ProxyJump = strings.TrimSpace(it.ProxyJump)
 		if it.Kind == "" {
 			switch it.IdentityType {
 			case "ssh":
-				it.Kind = "ssh"
+				if it.SSHHost != "" {
+					it.Kind = "ssh-proxy"
+				} else {
+					it.Kind = "ssh"
+				}
 			case "aws":
 				if it.AWSMode == "" || it.AWSMode == "sts" {
 					it.Kind = "aws-sts"
@@ -668,6 +737,14 @@ func (a *Agent) submitMCPBundle(ctx context.Context, grant vaultwire.MCPGrant, i
 	}
 	a.mu.Unlock()
 
+	var wsURL string
+	for _, it := range normalized {
+		if it.Kind == "ssh-proxy" {
+			wsURL = a.wsSSHProxyURL(pending.Request.Session, it.SSHHost)
+			break
+		}
+	}
+
 	if waitSec > 25 {
 		waitSec = 25
 	}
@@ -684,14 +761,18 @@ func (a *Agent) submitMCPBundle(ctx context.Context, grant vaultwire.MCPGrant, i
 			}
 			a.mu.Unlock()
 			if approved {
-				return map[string]any{
+				out := map[string]any{
 					"status":    "approved",
 					"requestId": pending.Request.ID,
 					"session":   pending.Request.Session,
 					"renewOf":   renewOf,
 					"expiresAt": exp,
 					"items":     normalized,
-				}, nil
+				}
+				if wsURL != "" {
+					out["wsProxyUrl"] = wsURL
+				}
+				return out, nil
 			}
 			if l == nil {
 				return map[string]any{
@@ -708,7 +789,7 @@ func (a *Agent) submitMCPBundle(ctx context.Context, grant vaultwire.MCPGrant, i
 		}
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"status":      "pending_approval",
 		"requestId":   pending.Request.ID,
 		"session":     pending.Request.Session,
@@ -717,7 +798,25 @@ func (a *Agent) submitMCPBundle(ctx context.Context, grant vaultwire.MCPGrant, i
 		"expiresAt":   pending.Request.ExpiresAt,
 		"items":       normalized,
 		"message":     fmt.Sprintf("Approval request %s (%d keys) sent to Vault. Approve with your passkey at %s/app/#requests, then call vault_lease_status or use the session.", pending.Request.ID, len(normalized), a.client.Config.Server),
-	}, nil
+	}
+	if wsURL != "" {
+		out["wsProxyUrl"] = wsURL
+	}
+	return out, nil
+}
+
+func (a *Agent) wsSSHProxyURL(session, host string) string {
+	base := a.client.Config.Server
+	if strings.HasPrefix(base, "https://") {
+		base = "wss://" + strings.TrimPrefix(base, "https://")
+	} else if strings.HasPrefix(base, "http://") {
+		base = "ws://" + strings.TrimPrefix(base, "http://")
+	}
+	u := strings.TrimRight(base, "/") + "/mcp/ssh/ws?session=" + url.QueryEscape(session)
+	if host != "" {
+		u += "&host=" + url.QueryEscape(host)
+	}
+	return u
 }
 
 func (a *Agent) findMCPLease(tokenID, requestID, session string) (*lease, error) {
@@ -794,7 +893,7 @@ func mcpToolDefinitions() []map[string]any {
 							"type":     "object",
 							"required": []string{"identityType"},
 							"properties": map[string]any{
-								"kind":         map[string]any{"type": "string", "enum": []string{"credentials", "aws-sts", "ssh", "age"}, "description": "Access kind. Defaults to aws-sts for aws, ssh for ssh, credentials otherwise."},
+								"kind":         map[string]any{"type": "string", "enum": []string{"credentials", "aws-sts", "ssh", "ssh-proxy", "age"}, "description": "Access kind. Use 'ssh-proxy' when the decrypting node should open the SSH connection itself (no outbound SSH needed on caller)."},
 								"identity":     map[string]any{"type": "string", "description": "Identity name (required if multiple identities of this type exist)."},
 								"identityType": map[string]any{"type": "string", "description": "Identity type: aws, github, cloudflare, docker, ssh, login, or credentials."},
 								"network":      map[string]any{"type": "string", "description": "Custom provider name when identityType is credentials."},
@@ -802,6 +901,14 @@ func mcpToolDefinitions() []map[string]any {
 								"roleArn":      map[string]any{"type": "string", "description": "Optional AWS IAM Role ARN to assume via STS AssumeRole."},
 								"roleSession":  map[string]any{"type": "string", "description": "Optional AWS STS RoleSessionName."},
 								"externalId":   map[string]any{"type": "string", "description": "Optional AWS STS ExternalId."},
+								"sshHost":      map[string]any{"type": "string", "description": "For ssh-proxy: target host or ~/.ssh/config alias (e.g. 'node-1' or 'node-1.grexie.com'). Required for ssh-proxy."},
+								"sshPort":      map[string]any{"type": "integer", "description": "For ssh-proxy: optional TCP port override (1-65535)."},
+								"sshUser":      map[string]any{"type": "string", "description": "For ssh-proxy: optional SSH login username."},
+								"sshCommand":   map[string]any{"type": "string", "description": "For ssh-proxy: optional exact command restriction. Omit to allow multiple commands or interactive shell on that host during the lease."},
+								"proxyJump":         map[string]any{"type": "string", "description": "For ssh-proxy: optional jumphost chain override (e.g. 'bastion' or 'tim@bastion:22')."},
+								"useSshConfig":      map[string]any{"type": "boolean", "description": "For ssh-proxy: resolve HostName, User, Port, ProxyJump, and HostKeyAlias from the decrypting node's ~/.ssh/config."},
+								"sshAllowScp":       map[string]any{"type": "boolean", "description": "For ssh-proxy: authorize SCP/SFTP file transfers (vault_scp_upload, vault_scp_download, WebSocket sftp subsystem)."},
+								"sshForwardTargets": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "For ssh-proxy: explicit host:port allowlist for SSH direct-tcpip port forwarding over WebSocket mode=forward (e.g. ['127.0.0.1:8080'])."},
 							},
 						},
 					},
@@ -882,6 +989,58 @@ func mcpToolDefinitions() []map[string]any {
 					"external_id":      map[string]any{"type": "string"},
 					"duration_seconds": map[string]any{"type": "integer"},
 					"region":           map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "vault_ssh_exec",
+			"description": "Execute a command over SSH directly from the decrypting node using an approved ssh-proxy lease (strict known_hosts verification, optional decrypting-node ~/.ssh/config & ProxyJump; private key never leaves the decrypting node; revoking the lease immediately kills the SSH connection). For interactive or streaming sessions, connect over WebSocket to wsProxyUrl (wss://<vault>/mcp/ssh/ws).",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"command"},
+				"properties": map[string]any{
+					"session":         map[string]any{"type": "string", "description": "Approved session name containing an ssh-proxy key."},
+					"request_id":      map[string]any{"type": "string", "description": "Approved request ID (alternative to session)."},
+					"identity":        map[string]any{"type": "string", "description": "Optional SSH identity name if multiple ssh-proxy entries exist."},
+					"host":            map[string]any{"type": "string", "description": "Target SSH host matching the approved sshHost."},
+					"user":            map[string]any{"type": "string", "description": "Optional login user (must match approved sshUser if pinned)."},
+					"command":         map[string]any{"type": "string", "description": "Command to execute on the remote host (must match approved sshCommand if pinned)."},
+					"stdin":           map[string]any{"type": "string", "description": "Optional stdin text sent to the remote command."},
+					"timeout_seconds": map[string]any{"type": "integer", "description": "Command timeout in seconds (1-300, default 60)."},
+				},
+			},
+		},
+		{
+			"name":        "vault_scp_upload",
+			"description": "Upload a file to a remote host over SCP directly from the decrypting node using an approved ssh-proxy lease with sshAllowScp: true.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"remote_path", "content_base64"},
+				"properties": map[string]any{
+					"session":        map[string]any{"type": "string"},
+					"request_id":     map[string]any{"type": "string"},
+					"identity":       map[string]any{"type": "string"},
+					"host":           map[string]any{"type": "string"},
+					"user":           map[string]any{"type": "string"},
+					"remote_path":    map[string]any{"type": "string", "description": "Destination file path on the remote server."},
+					"mode":           map[string]any{"type": "string", "description": "Optional 4-digit octal file permissions (default 0644)."},
+					"content_base64": map[string]any{"type": "string", "description": "Base64-encoded file contents (up to 4 MiB)."},
+				},
+			},
+		},
+		{
+			"name":        "vault_scp_download",
+			"description": "Download a file from a remote host over SCP directly from the decrypting node using an approved ssh-proxy lease with sshAllowScp: true.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"remote_path"},
+				"properties": map[string]any{
+					"session":     map[string]any{"type": "string"},
+					"request_id":  map[string]any{"type": "string"},
+					"identity":    map[string]any{"type": "string"},
+					"host":        map[string]any{"type": "string"},
+					"user":        map[string]any{"type": "string"},
+					"remote_path": map[string]any{"type": "string", "description": "Source file path on the remote server."},
 				},
 			},
 		},

@@ -74,6 +74,8 @@ vault revoke --session deploy-30m
 
 Vault exposes a public-facing Streamable HTTP MCP endpoint at `/mcp` with standard OAuth 2.1 + PKCE discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`). Connecting an MCP client opens a browser passkey authorization flow that cryptographically binds the MCP token to a specific paired decrypting node (`vault agent serve`) via an owner-signed `MCPGrant`. The decrypting node maintains an outbound device-proof-authenticated WebSocket tunnel to central (`/api/v1/device/agent-tunnel`) and executes MCP tools locally while still requiring normal mobile/tablet/browser passkey decryption for every credential request or renewal.
 
+For remote environments without outbound SSH access, MCP clients can request `ssh-proxy` leases naming the target host, login user, optional decrypting-node `~/.ssh/config` & `ProxyJump` routing, and optional exact command scope. The decrypting node opens the SSH connection itself with strict `known_hosts` verification (never exporting the private key), exposed via both `vault_ssh_exec` and a bidirectional WebSocket SSH proxy at `wss://vault.grexie.com/mcp/ssh/ws`. Revoking the lease immediately kills all active SSH connections.
+
 In the web/mobile app, you can also export private keys directly after a fresh server-verified passkey check in addition to copying public identities.
 
 Encryption uses a signed, encrypted-to-device public-key catalog and needs no approval or lease. Decryption without `--session` asks for one approval bound to the document header, then discards access. An age lease can be requested with `request --access age` and reused with `decrypt --session NAME`.

@@ -22,7 +22,7 @@ func DecodeRequest(raw []byte) (Request, error) {
 		allowed[name] = true
 	}
 	itemAllowed := map[string]bool{}
-	for _, name := range []string{"kind", "identity", "identityType", "network", "awsMode", "roleArn", "roleSession", "externalId"} {
+	for _, name := range []string{"kind", "identity", "identityType", "network", "awsMode", "roleArn", "roleSession", "externalId", "sshHost", "sshPort", "sshUser", "sshCommand", "proxyJump", "useSshConfig", "sshAllowScp", "sshForwardTargets"} {
 		itemAllowed[name] = true
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))

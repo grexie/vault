@@ -17,6 +17,7 @@ import (
 	"github.com/grexie/vault/internal/awssts"
 	"github.com/grexie/vault/internal/keyparse"
 	"github.com/grexie/vault/internal/provider"
+	"github.com/grexie/vault/internal/sshproxy"
 	"github.com/grexie/vault/internal/vaultwire"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -43,7 +44,7 @@ func buildBundleEntries(approval vaultwire.Approval) ([]*bundleEntry, error) {
 	for _, item := range approval.Items {
 		entry := &bundleEntry{item: item}
 		switch item.Kind {
-		case "ssh", "age":
+		case "ssh", "age", "ssh-proxy":
 			key, err := keyparse.ParseRaw(item.Secret, nil)
 			if err != nil {
 				cleanup()
@@ -54,14 +55,28 @@ func buildBundleEntries(approval vaultwire.Approval) ([]*bundleEntry, error) {
 				cleanup()
 				return nil, errors.New("bundle SSH key does not match public key")
 			}
-			if item.Kind == "ssh" {
+			switch item.Kind {
+			case "ssh":
 				entry.ring = agent.NewKeyring()
 				lifetime := uint32(max(1, int64(time.Until(approval.ExpiresAt).Seconds())))
 				if err := entry.ring.Add(agent.AddedKey{PrivateKey: key, Comment: item.Identity, LifetimeSecs: lifetime}); err != nil {
 					cleanup()
 					return nil, err
 				}
-			} else {
+			case "ssh-proxy":
+				strong, err := sshproxy.StrongSigner(signer)
+				if err != nil {
+					cleanup()
+					return nil, err
+				}
+				entry.signer = strong
+				entry.ring = agent.NewKeyring()
+				lifetime := uint32(max(1, int64(time.Until(approval.ExpiresAt).Seconds())))
+				if err := entry.ring.Add(agent.AddedKey{PrivateKey: key, Comment: item.Identity, LifetimeSecs: lifetime}); err != nil {
+					cleanup()
+					return nil, err
+				}
+			default:
 				var err error
 				switch k := key.(type) {
 				case ed25519.PrivateKey:

@@ -3,7 +3,15 @@ package vaultwire
 import (
 	"encoding/json"
 	"errors"
+	"net"
+	"regexp"
+	"strconv"
 	"strings"
+)
+
+var (
+	sshHostPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
+	sshUserPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 )
 
 // ValidateRequest is shared by the API and the browser worker. A review for one
@@ -28,7 +36,7 @@ func ValidateRequest(q Request) error {
 					valid = false
 					break
 				}
-				key := item.Kind + "\x00" + item.IdentityType + "\x00" + item.Network + "\x00" + item.Identity + "\x00" + item.AWSMode + "\x00" + item.RoleARN
+				key := item.Kind + "\x00" + item.IdentityType + "\x00" + item.Network + "\x00" + item.Identity + "\x00" + item.AWSMode + "\x00" + item.RoleARN + "\x00" + item.SSHHost + "\x00" + strconv.Itoa(item.SSHPort) + "\x00" + item.SSHUser + "\x00" + item.SSHCommand + "\x00" + item.ProxyJump
 				if seen[key] {
 					valid = false
 					break
@@ -71,18 +79,97 @@ func ValidateRequest(q Request) error {
 	return nil
 }
 
+// ValidateProxyJump checks a comma-separated OpenSSH ProxyJump chain (up to 4 hops).
+func ValidateProxyJump(jump string) error {
+	if jump == "" {
+		return nil
+	}
+	if len(jump) > 256 || strings.ContainsAny(jump, "\x00\r\n\t ") {
+		return errors.New("invalid proxyJump specification")
+	}
+	hops := strings.Split(jump, ",")
+	if len(hops) > 4 {
+		return errors.New("proxyJump supports at most 4 hops")
+	}
+	for _, hop := range hops {
+		if hop == "" {
+			return errors.New("empty proxyJump hop")
+		}
+		rest := hop
+		if user, after, ok := strings.Cut(rest, "@"); ok {
+			if !sshUserPattern.MatchString(user) {
+				return errors.New("invalid proxyJump username")
+			}
+			rest = after
+		}
+		host := rest
+		if h, p, ok := strings.Cut(rest, ":"); ok {
+			port, err := strconv.Atoi(p)
+			if err != nil || port < 1 || port > 65535 {
+				return errors.New("invalid proxyJump port")
+			}
+			host = h
+		}
+		if !sshHostPattern.MatchString(host) {
+			return errors.New("invalid proxyJump host")
+		}
+	}
+	return nil
+}
+
 // ValidateRequestItem checks a single key entry inside a multi-key bundle request.
 func ValidateRequestItem(item RequestItem) error {
-	if len(item.Identity) > 80 || len(item.Network) > 80 || strings.ContainsAny(item.Identity+item.Network+item.RoleARN+item.RoleSession+item.ExternalID, "\x00\r\n") {
+	if len(item.Identity) > 80 || len(item.Network) > 80 || strings.ContainsAny(item.Identity+item.Network+item.RoleARN+item.RoleSession+item.ExternalID+item.SSHHost+item.SSHUser+item.ProxyJump, "\x00\r\n") {
 		return errors.New("invalid bundle item")
 	}
 	if len(item.RoleARN) > 512 || len(item.RoleSession) > 64 || len(item.ExternalID) > 1224 {
 		return errors.New("invalid bundle STS parameters")
 	}
+	if item.Kind != "ssh-proxy" && (item.SSHHost != "" || item.SSHPort != 0 || item.SSHUser != "" || item.SSHCommand != "" || item.ProxyJump != "" || item.UseSSHConfig || item.SSHAllowSCP || len(item.SSHForwardTargets) > 0) {
+		return errors.New("SSH proxy target fields apply only to ssh-proxy items")
+	}
 	switch item.Kind {
 	case "ssh", "age":
 		if item.IdentityType != "ssh" || item.AWSMode != "" || item.RoleARN != "" {
 			return errors.New("ssh/age bundle item requires ssh identity type")
+		}
+	case "ssh-proxy":
+		if item.IdentityType != "ssh" || item.AWSMode != "" || item.RoleARN != "" || item.RoleSession != "" || item.ExternalID != "" {
+			return errors.New("ssh-proxy bundle item requires ssh identity type")
+		}
+		if !sshHostPattern.MatchString(item.SSHHost) {
+			return errors.New("ssh-proxy requires a valid target sshHost (no wildcards or whitespace)")
+		}
+		if item.SSHPort < 0 || item.SSHPort > 65535 {
+			return errors.New("invalid sshPort")
+		}
+		if item.SSHUser != "" && !sshUserPattern.MatchString(item.SSHUser) {
+			return errors.New("invalid sshUser")
+		}
+		if len(item.SSHCommand) > 4096 || strings.ContainsRune(item.SSHCommand, '\x00') {
+			return errors.New("invalid sshCommand")
+		}
+		if err := ValidateProxyJump(item.ProxyJump); err != nil {
+			return err
+		}
+		if len(item.SSHForwardTargets) > 16 {
+			return errors.New("sshForwardTargets supports at most 16 entries")
+		}
+		for _, target := range item.SSHForwardTargets {
+			if len(target) > 260 || strings.ContainsAny(target, "\x00\r\n\t ") {
+				return errors.New("invalid sshForwardTarget")
+			}
+			host, portStr, err := net.SplitHostPort(target)
+			if err != nil {
+				return errors.New("sshForwardTargets entries must be host:port")
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 1 || port > 65535 {
+				return errors.New("invalid sshForwardTargets port")
+			}
+			if ip := net.ParseIP(host); ip == nil && !sshHostPattern.MatchString(host) {
+				return errors.New("invalid sshForwardTargets host")
+			}
 		}
 	case "aws-sts":
 		if item.IdentityType != "aws" {

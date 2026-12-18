@@ -39,7 +39,7 @@ func newVaultCommand(ctx context.Context, args []string) (bool, error) {
 			}
 		}
 		switch s {
-		case "agent", "_device-bridge", "ssh", "scp", "pair", "provider", "import", "identity", "run", "aws", "aws-sts", "gh", "github", "docker", "cloudflare", "wrangler", "autofill", "browser", "card-cvv", "api", "keychain", "sign", "foundry", "hyperliquid", "browser-wallet":
+		case "agent", "_device-bridge", "ssh", "scp", "ws-ssh", "ws-scp", "ws-forward", "_ws-tcp", "pair", "provider", "import", "identity", "run", "aws", "aws-sts", "gh", "github", "docker", "cloudflare", "wrangler", "autofill", "browser", "card-cvv", "api", "keychain", "sign", "foundry", "hyperliquid", "browser-wallet":
 			return true
 		}
 		return false
@@ -82,6 +82,14 @@ func newVaultCommand(ctx context.Context, args []string) (bool, error) {
 		return true, managedCommand(ctx, o, cmd, tail)
 	case "aws-sts":
 		return true, awsSTSCommand(ctx, o, tail)
+	case "ws-ssh":
+		return true, wsSSHCommand(ctx, o, "ssh", tail)
+	case "ws-scp":
+		return true, wsSSHCommand(ctx, o, "scp", tail)
+	case "ws-forward":
+		return true, wsForwardCommand(ctx, o, tail)
+	case "_ws-tcp":
+		return true, wsTCPCommand(ctx, o, tail)
 	case "browser-wallet":
 		return true, browserWalletCommand(ctx, o, tail)
 	case "hyperliquid":

@@ -834,6 +834,10 @@ function describeBundleItemKind(item) {
   if (item.kind === "aws-sts" || item.awsMode === "sts") {
     return item.roleArn ? "AWS STS AssumeRole" : "AWS STS Temporary Session";
   }
+  if (item.kind === "ssh-proxy") {
+    const target = (item.sshUser ? item.sshUser + "@" : "") + item.sshHost + (item.sshPort ? ":" + item.sshPort : "");
+    return `Proxied SSH to ${target}`;
+  }
   if (item.kind === "ssh") return "SSH signing lease";
   if (item.kind === "age") return "Age decryption lease";
   return "Reusable credential lease";
@@ -948,19 +952,48 @@ async function reviewRequest(request) {
     const list = node("div", undefined, "bundle-items");
     let hasSTS = false;
     let hasRawCred = false;
+    let hasSSHProxy = false;
+    let hasSSHProxyShell = false;
     for (const item of spec.items) {
       const row = node("div", undefined, "bundle-item-row");
       const left = node("div");
       const label = item.identity || `Only matching ${item.identityType}`;
       left.append(node("strong", label), node("span", describeBundleItemKind(item)));
       if (item.roleArn) left.append(node("code", item.roleArn));
-      const badge = node("span", item.identityType, "badge" + (item.kind === "aws-sts" || item.awsMode === "sts" ? " green" : ""));
+      if (item.kind === "ssh-proxy") {
+        hasSSHProxy = true;
+        const details = [];
+        details.push(`Host: ${item.sshHost}${item.sshPort ? ":" + item.sshPort : ""}`);
+        details.push(`User: ${item.sshUser || "from decrypting node ~/.ssh/config"}`);
+        if (item.proxyJump) details.push(`ProxyJump: ${item.proxyJump}`);
+        if (item.useSshConfig) details.push("Uses decrypting node ~/.ssh/config");
+        if (item.sshAllowScp) details.push("SCP/SFTP enabled");
+        if (Array.isArray(item.sshForwardTargets) && item.sshForwardTargets.length) {
+          details.push(`Port forward: ${item.sshForwardTargets.join(", ")}`);
+        }
+        left.append(node("span", details.join(" · ")));
+        if (item.sshCommand) {
+          left.append(node("code", `$ ${item.sshCommand}`));
+        } else {
+          hasSSHProxyShell = true;
+          left.append(node("span", "Command scope: interactive shell / multiple commands on this host"));
+        }
+      }
+      const badgeText = item.kind === "ssh-proxy" ? (item.sshCommand ? "ssh exact" : "ssh shell") : item.identityType;
+      const badgeClass = "badge" + (item.kind === "aws-sts" || item.awsMode === "sts" ? " green" : item.kind === "ssh-proxy" ? (item.sshCommand ? " green" : " amber") : "");
+      const badge = node("span", badgeText, badgeClass);
       row.append(left, badge);
       list.append(row);
       if (item.kind === "aws-sts" || item.awsMode === "sts") hasSTS = true;
       else if (item.kind === "credentials") hasRawCred = true;
     }
     content.append(list);
+    if (hasSSHProxy) {
+      content.append(node("p", "Opened directly by your decrypting node with strict known_hosts host-key verification. Your SSH private key stays on your decrypting node, and revoking immediately kills active SSH connections.", "info-banner"));
+    }
+    if (hasSSHProxyShell) {
+      content.append(node("p", "No single command was pinned: this client can run multiple commands or open an interactive shell on the named host until the lease expires or is revoked.", "warning"));
+    }
     if (hasSTS) {
       content.append(node("p", "Temporary AWS STS credentials are minted inside your decrypting node. Your long-lived IAM secret key never leaves that node.", "info-banner"));
     }
@@ -1274,6 +1307,14 @@ $("approve-request").onclick = () => action($("approve-request"), async () => {
         roleArn: item.roleArn || "",
         roleSession: item.roleSession || "",
         externalId: item.externalId || "",
+        sshHost: item.sshHost || "",
+        sshPort: item.sshPort || 0,
+        sshUser: item.sshUser || "",
+        sshCommand: item.sshCommand || "",
+        proxyJump: item.proxyJump || "",
+        useSshConfig: !!item.useSshConfig,
+        sshAllowScp: !!item.sshAllowScp,
+        sshForwardTargets: Array.isArray(item.sshForwardTargets) ? item.sshForwardTargets : [],
       });
       authorizedItems.push({
         kind: item.kind,
@@ -1284,6 +1325,14 @@ $("approve-request").onclick = () => action($("approve-request"), async () => {
         publicKey: id.publicKey || "",
         awsMode: item.awsMode || "",
         roleArn: item.roleArn || "",
+        sshHost: item.sshHost || "",
+        sshPort: item.sshPort || 0,
+        sshUser: item.sshUser || "",
+        sshCommand: item.sshCommand || "",
+        proxyJump: item.proxyJump || "",
+        useSshConfig: !!item.useSshConfig,
+        sshAllowScp: !!item.sshAllowScp,
+        sshForwardTargets: Array.isArray(item.sshForwardTargets) ? item.sshForwardTargets : [],
       });
     }
     const receiverHash = await digest(unb64(request.receiver.payload));

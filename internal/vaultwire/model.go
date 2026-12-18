@@ -3,7 +3,7 @@ package vaultwire
 import "time"
 
 type RequestItem struct {
-	Kind         string `json:"kind"` // ssh, age, credentials, aws-sts
+	Kind         string `json:"kind"` // ssh, age, credentials, aws-sts, ssh-proxy
 	Identity     string `json:"identity"`
 	IdentityType string `json:"identityType"`
 	Network      string `json:"network,omitempty"`
@@ -11,6 +11,14 @@ type RequestItem struct {
 	RoleARN      string `json:"roleArn,omitempty"`
 	RoleSession  string `json:"roleSession,omitempty"`
 	ExternalID   string `json:"externalId,omitempty"`
+	SSHHost           string   `json:"sshHost,omitempty"`           // target host or decrypting-node ~/.ssh/config alias
+	SSHPort           int      `json:"sshPort,omitempty"`           // optional port override (1-65535)
+	SSHUser           string   `json:"sshUser,omitempty"`           // optional login user override
+	SSHCommand        string   `json:"sshCommand,omitempty"`        // optional exact command restriction
+	ProxyJump         string   `json:"proxyJump,omitempty"`         // optional jumphost chain override
+	UseSSHConfig      bool     `json:"useSshConfig,omitempty"`      // honor decrypting node ~/.ssh/config & ProxyJump
+	SSHAllowSCP       bool     `json:"sshAllowScp,omitempty"`       // explicitly authorize SCP/SFTP file transfer
+	SSHForwardTargets []string `json:"sshForwardTargets,omitempty"` // explicit host:port allowlist for SSH port forwarding
 }
 
 // Request is immutable and signed by the paired requesting device. A browser
@@ -55,6 +63,14 @@ type ApprovalItem struct {
 	RoleARN      string `json:"roleArn,omitempty"`
 	RoleSession  string `json:"roleSession,omitempty"`
 	ExternalID   string `json:"externalId,omitempty"`
+	SSHHost           string   `json:"sshHost,omitempty"`
+	SSHPort           int      `json:"sshPort,omitempty"`
+	SSHUser           string   `json:"sshUser,omitempty"`
+	SSHCommand        string   `json:"sshCommand,omitempty"`
+	ProxyJump         string   `json:"proxyJump,omitempty"`
+	UseSSHConfig      bool     `json:"useSshConfig,omitempty"`
+	SSHAllowSCP       bool     `json:"sshAllowScp,omitempty"`
+	SSHForwardTargets []string `json:"sshForwardTargets,omitempty"`
 }
 
 type Approval struct {
@@ -79,6 +95,14 @@ type AuthorizedItem struct {
 	PublicKey    string `json:"publicKey,omitempty"`
 	AWSMode      string `json:"awsMode,omitempty"`
 	RoleARN      string `json:"roleArn,omitempty"`
+	SSHHost           string   `json:"sshHost,omitempty"`
+	SSHPort           int      `json:"sshPort,omitempty"`
+	SSHUser           string   `json:"sshUser,omitempty"`
+	SSHCommand        string   `json:"sshCommand,omitempty"`
+	ProxyJump         string   `json:"proxyJump,omitempty"`
+	UseSSHConfig      bool     `json:"useSshConfig,omitempty"`
+	SSHAllowSCP       bool     `json:"sshAllowScp,omitempty"`
+	SSHForwardTargets []string `json:"sshForwardTargets,omitempty"`
 }
 
 // Authorization is public approval metadata. The owner signs the exact routing
@@ -172,16 +196,35 @@ type MCPGrant struct {
 	ExpiresAt  time.Time `json:"expiresAt"`
 }
 
-// TunnelFrame carries authenticated MCP control/RPC traffic over the outbound
-// WebSocket tunnel from a paired decrypting node to central.
+// TunnelFrame carries authenticated MCP control/RPC and proxied SSH stream
+// traffic over the outbound WebSocket tunnel from a paired decrypting node to central.
 type TunnelFrame struct {
 	ID         string  `json:"id,omitempty"`
-	Type       string  `json:"type"` // mcp_call, mcp_reply, revoke_token, ping, pong
+	Type       string  `json:"type"` // mcp_call, mcp_reply, revoke_token, ping, pong, ssh_open, ssh_opened, ssh_data, ssh_stderr, ssh_resize, ssh_eof, ssh_exit, ssh_close
 	TokenID    string  `json:"tokenId,omitempty"`
 	Grant      *Signed `json:"grant,omitempty"`
 	Payload    []byte  `json:"payload,omitempty"`
 	Error      string  `json:"error,omitempty"`
 	StatusCode int     `json:"statusCode,omitempty"`
+	Cols       int     `json:"cols,omitempty"`
+	Rows       int     `json:"rows,omitempty"`
+	ExitCode   *int    `json:"exitCode,omitempty"`
+}
+
+// SSHStreamOpen is carried in TunnelFrame.Payload for Type="ssh_open".
+type SSHStreamOpen struct {
+	Session       string `json:"session,omitempty"`
+	RequestID     string `json:"requestId,omitempty"`
+	Identity      string `json:"identity,omitempty"`
+	Host          string `json:"host,omitempty"`
+	User          string `json:"user,omitempty"`
+	Mode          string `json:"mode,omitempty"` // "exec", "shell", "subsystem", or "forward"
+	Command       string `json:"command,omitempty"`
+	Subsystem     string `json:"subsystem,omitempty"`     // e.g. "sftp"
+	ForwardTarget string `json:"forwardTarget,omitempty"` // host:port for mode="forward"
+	Term          string `json:"term,omitempty"`
+	Cols          int    `json:"cols,omitempty"`
+	Rows          int    `json:"rows,omitempty"`
 }
 
 // BundleCredentialQuery asks a decrypting node for one approved item inside an

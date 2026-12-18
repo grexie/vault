@@ -113,6 +113,7 @@ func (s *Server) revokeIdentityRequests(r *http.Request, user User, items []iden
 			if err != nil {
 				return err
 			}
+			s.tunnels.NotifyRevokeRequest(user.key(), state.AgentID, state.ID)
 			break
 		}
 	}

@@ -29,10 +29,11 @@ import (
 )
 
 type bundleEntry struct {
-	item  vaultwire.ApprovalItem
-	ring  agent.Agent
-	age   age.Identity
-	creds *provider.Credentials
+	item   vaultwire.ApprovalItem
+	ring   agent.Agent
+	signer ssh.Signer
+	age    age.Identity
+	creds  *provider.Credentials
 }
 
 type lease struct {
@@ -45,15 +46,19 @@ type lease struct {
 	oneShotUsed bool
 	mcpTokenID  string
 	stsClient   *awssts.Client
+	activeConns map[string]func()
 }
 type Agent struct {
-	client        *device.Client
-	stsClient     *awssts.Client
-	mu            sync.Mutex
-	leases        map[string]*lease
-	mcpSessions   map[string]string // tokenID+"\x00"+session -> active requestID
-	revokedTokens map[string]time.Time
-	capacity      chan struct{}
+	client          *device.Client
+	stsClient       *awssts.Client
+	sshConfigPath   string
+	knownHostsFiles []string
+	mu              sync.Mutex
+	leases          map[string]*lease
+	mcpSessions     map[string]string // tokenID+"\x00"+session -> active requestID
+	revokedTokens   map[string]time.Time
+	sshStreams      map[string]*activeSSHStream
+	capacity        chan struct{}
 }
 
 func New(c *device.Client) *Agent {
@@ -63,6 +68,7 @@ func New(c *device.Client) *Agent {
 		leases:        map[string]*lease{},
 		mcpSessions:   map[string]string{},
 		revokedTokens: map[string]time.Time{},
+		sshStreams:    map[string]*activeSSHStream{},
 		capacity:      make(chan struct{}, 32),
 	}
 }
@@ -74,8 +80,31 @@ func (a *Agent) SetSTSClient(c *awssts.Client) {
 	a.stsClient = c
 }
 
+// SetSSHProxyConfig overrides ~/.ssh/config and known_hosts paths (for isolated tests).
+func (a *Agent) SetSSHProxyConfig(configPath string, knownHosts []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sshConfigPath = configPath
+	a.knownHostsFiles = append([]string(nil), knownHosts...)
+}
+
+// RevokeRequest immediately drops an in-memory lease and kills all active SSH connections using it.
+func (a *Agent) RevokeRequest(id string) {
+	if id == "" {
+		return
+	}
+	a.mu.Lock()
+	a.drop(id)
+	a.mu.Unlock()
+}
+
 func (a *Agent) drop(id string) {
 	if l := a.leases[id]; l != nil {
+		kills := make([]func(), 0, len(l.activeConns))
+		for k, fn := range l.activeConns {
+			kills = append(kills, fn)
+			delete(l.activeConns, k)
+		}
 		clear(l.pending.Private)
 		if l.approval != nil {
 			clear(l.approval.Secret)
@@ -88,6 +117,7 @@ func (a *Agent) drop(id string) {
 		}
 		for _, entry := range l.bundle {
 			clear(entry.item.Secret)
+			entry.signer = nil
 			if entry.ring != nil {
 				entry.ring.RemoveAll()
 			}
@@ -105,6 +135,9 @@ func (a *Agent) drop(id string) {
 			}
 		}
 		delete(a.leases, id)
+		for _, fn := range kills {
+			go fn()
+		}
 	}
 }
 func (a *Agent) Close() {
@@ -355,6 +388,14 @@ func (l *lease) executeContext(ctx context.Context, q vaultwire.RPC) ([]byte, er
 				PublicKey:    entry.item.PublicKey,
 				AWSMode:      entry.item.AWSMode,
 				RoleARN:      entry.item.RoleARN,
+				SSHHost:           entry.item.SSHHost,
+				SSHPort:           entry.item.SSHPort,
+				SSHUser:           entry.item.SSHUser,
+				SSHCommand:        entry.item.SSHCommand,
+				ProxyJump:         entry.item.ProxyJump,
+				UseSSHConfig:      entry.item.UseSSHConfig,
+				SSHAllowSCP:       entry.item.SSHAllowSCP,
+				SSHForwardTargets: entry.item.SSHForwardTargets,
 			})
 		}
 		return json.Marshal(map[string]any{

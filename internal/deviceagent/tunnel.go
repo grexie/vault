@@ -134,6 +134,19 @@ func (a *Agent) runTunnelOnce(ctx context.Context) bool {
 			_ = sendFrame(vaultwire.TunnelFrame{ID: frame.ID, Type: "pong"})
 		case "revoke_token":
 			a.RevokeMCPToken(frame.TokenID)
+		case "revoke_request":
+			a.RevokeRequest(frame.ID)
+		case "ssh_open":
+			f := frame
+			go a.handleSSHStreamOpen(ctx, sendFrame, f)
+		case "ssh_data":
+			a.handleSSHStreamData(frame)
+		case "ssh_resize":
+			a.handleSSHStreamResize(frame)
+		case "ssh_eof":
+			a.handleSSHStreamEOF(frame)
+		case "ssh_close":
+			a.handleSSHStreamClose(frame)
 		case "mcp_call":
 			f := frame
 			go func() {

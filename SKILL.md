@@ -132,6 +132,19 @@ Grexie Vault exposes a public Streamable HTTP MCP endpoint at `https://vault.gre
    - `vault_lease_status` / `vault_revoke_lease`: inspects or immediately revokes MCP-owned leases.
    - `vault_get_aws_sts_credentials`: mints temporary AWS STS credentials (`GetSessionToken` or `AssumeRole`) inside the decrypting node; long-lived IAM keys never leave the node.
    - `vault_get_credential`: obtains a leased credential from an approved bundle (STS-only AWS leases refuse downgrade to direct IAM keys).
+   - `vault_ssh_exec`: executes an SSH command directly from the decrypting node using an approved `ssh-proxy` lease (works even when the MCP caller has no outbound SSH access!). The phone approval explicitly shows the target host, login user, optional `useSshConfig` / `proxyJump` jumphost settings on the decrypting host, optional `sshAllowScp`, optional `sshForwardTargets`, and optional exact `sshCommand` restriction. Strict `known_hosts` host-key verification is enforced on every hop, the SSH private key never leaves the decrypting node, and revoking the lease immediately kills active SSH connections.
+   - `vault_scp_upload` / `vault_scp_download`: transfers files over SCP directly from the decrypting node when `sshAllowScp: true` is approved.
+   - **WebSocket SSH Proxy (`wss://vault.grexie.com/mcp/ssh/ws`) & Native `ssh` / `scp` / Port Forwarding**:
+     - For streaming exec, interactive PTY shells, SFTP (`mode=subsystem&subsystem=sftp`), SSH port forwarding (`mode=forward&target=host:port`, strictly checked against approved `sshForwardTargets`), or native OpenSSH `ProxyCommand` (`mode=tcp&format=binary`) + `IdentityAgent` (`mode=agent&format=binary`), connect with `Authorization: Bearer <mcp_token>` to the `wsProxyUrl` returned by `vault_request_access` / `vault_lease_status`.
+     - For **native `ssh`, `scp`, and `ssh -L` port forwarding** on machines with blocked outbound port 22 (HTTPS-only egress):
+       ```sh
+       export VAULT_MCP_TOKEN="gxv_..."
+       vault ws-ssh --session my-ssh node-1 docker ps
+       vault ws-ssh --session my-ssh -L 127.0.0.1:8080:127.0.0.1:8080 -N node-1
+       vault ws-scp --session my-ssh ./file.txt node-1:/tmp/file.txt
+       vault ws-forward --session my-ssh --host node-1 --listen 127.0.0.1:8080 --target 127.0.0.1:8080
+       ```
+     - Revoking the lease immediately kills every active SSH session, SCP transfer, native `mode=tcp` pipe, and port-forwarded TCP connection.
    - `vault_api_request`: performs bounded GitHub or Cloudflare API calls directly inside the decrypting node.
    - `vault_age_encrypt` / `vault_age_decrypt`: public-key encryption and lease-backed age decryption.
 4. Revoke connected MCP clients anytime in Settings → MCP connections; active MCP leases are immediately dropped on the decrypting node.

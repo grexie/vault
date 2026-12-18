@@ -39,6 +39,7 @@ type agentConn struct {
 	writeMu     sync.Mutex
 	mu          sync.Mutex
 	pending     map[string]chan vaultwire.TunnelFrame
+	streams     map[string]chan vaultwire.TunnelFrame
 	closed      bool
 }
 
@@ -59,6 +60,10 @@ func (c *agentConn) close() {
 	for id, ch := range c.pending {
 		close(ch)
 		delete(c.pending, id)
+	}
+	for id, ch := range c.streams {
+		close(ch)
+		delete(c.streams, id)
 	}
 	c.mu.Unlock()
 	_ = c.conn.Close()
@@ -83,6 +88,7 @@ func (r *tunnelRegistry) Register(ownerID, agentID, agentName string, conn *webs
 		connectedAt: time.Now().UTC(),
 		conn:        conn,
 		pending:     map[string]chan vaultwire.TunnelFrame{},
+		streams:     map[string]chan vaultwire.TunnelFrame{},
 	}
 	key := tunnelKey(ownerID, agentID)
 	r.mu.Lock()
@@ -155,6 +161,18 @@ func (r *tunnelRegistry) NotifyRevokeToken(ownerID, agentID, tokenID string) {
 	}
 }
 
+func (r *tunnelRegistry) NotifyRevokeRequest(ownerID, agentID, requestID string) {
+	if ownerID == "" || agentID == "" || requestID == "" {
+		return
+	}
+	r.mu.RLock()
+	ac := r.conns[tunnelKey(ownerID, agentID)]
+	r.mu.RUnlock()
+	if ac != nil {
+		_ = ac.send(vaultwire.TunnelFrame{ID: requestID, Type: "revoke_request"})
+	}
+}
+
 func (r *tunnelRegistry) CallMCP(ctx context.Context, ownerID, agentID, tokenID string, grant *vaultwire.Signed, payload []byte) (vaultwire.TunnelFrame, error) {
 	r.mu.RLock()
 	ac := r.conns[tunnelKey(ownerID, agentID)]
@@ -211,6 +229,7 @@ func (s *Server) mcpRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("OPTIONS /oauth/token", s.oauthCORS)
 	mux.HandleFunc("POST /mcp", s.handleMCP)
 	mux.HandleFunc("OPTIONS /mcp", s.oauthCORS)
+	mux.HandleFunc("GET /mcp/ssh/ws", s.handleMCPSSHWS)
 	mux.HandleFunc("POST /api/v1/oauth/client-info", s.requireSession(s.oauthClientInfo))
 	mux.HandleFunc("POST /api/v1/oauth/authorize/finish", s.requireSession(s.oauthAuthorizeFinish))
 	mux.HandleFunc("GET /api/v1/mcp/tokens", s.requireSession(s.listMCPTokens))
@@ -320,6 +339,18 @@ func (s *Server) agentTunnel(w http.ResponseWriter, r *http.Request, d deviceRec
 				select {
 				case ch <- frame:
 				default:
+				}
+			}
+		case "ssh_opened", "ssh_data", "ssh_stderr", "ssh_exit", "ssh_close":
+			ac.mu.Lock()
+			ch := ac.streams[frame.ID]
+			ac.mu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- frame:
+				default:
+					// Drop slow consumer stream cleanly if buffer saturates.
+					_ = ac.send(vaultwire.TunnelFrame{ID: frame.ID, Type: "ssh_close"})
 				}
 			}
 		case "ping":

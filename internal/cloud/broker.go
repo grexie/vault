@@ -294,6 +294,9 @@ func (s *Server) setStatus(w http.ResponseWriter, r *http.Request, q vaultwire.R
 		fail(w, 409, "Request changed; retry")
 		return
 	}
+	if status == "revoked" {
+		s.tunnels.NotifyRevokeRequest(q.OwnerID, q.AgentID, q.ID)
+	}
 	reply(w, 200, map[string]bool{"ok": true})
 }
 func (s *Server) deviceInbox(w http.ResponseWriter, r *http.Request, d deviceRecord) {

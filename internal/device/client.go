@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -380,6 +381,11 @@ func (c *Client) Approval(p Pending, state vaultwire.RequestState) (vaultwire.Ap
 			}
 			if reqItem.RoleARN != "" && got.RoleARN != reqItem.RoleARN {
 				return vaultwire.Approval{}, errors.New("bundle approval AWS role ARN mismatch")
+			}
+			if reqItem.Kind == "ssh-proxy" {
+				if got.SSHHost != reqItem.SSHHost || got.SSHPort != reqItem.SSHPort || got.SSHUser != reqItem.SSHUser || got.SSHCommand != reqItem.SSHCommand || got.ProxyJump != reqItem.ProxyJump || got.UseSSHConfig != reqItem.UseSSHConfig || got.SSHAllowSCP != reqItem.SSHAllowSCP || !slices.Equal(got.SSHForwardTargets, reqItem.SSHForwardTargets) {
+					return vaultwire.Approval{}, errors.New("bundle approval SSH proxy target mismatch")
+				}
 			}
 		}
 		return a, nil
