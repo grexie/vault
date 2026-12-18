@@ -21,7 +21,9 @@ import (
 )
 
 var (
-	mcpScopesSupported = []string{"vault:read", "vault:request", "vault:renew"}
+	errDecryptingNodeOffline      = errors.New("decrypting node offline")
+	errDecryptingNodeDisconnected = errors.New("decrypting node disconnected during call")
+	mcpScopesSupported            = []string{"vault:read", "vault:request", "vault:renew"}
 	customSchemeRe     = regexp.MustCompile(`^[a-z][a-z0-9+.-]{1,31}$`)
 	wsUpgrader         = websocket.Upgrader{
 		ReadBufferSize:  64 * 1024,
@@ -178,14 +180,14 @@ func (r *tunnelRegistry) CallMCP(ctx context.Context, ownerID, agentID, tokenID 
 	ac := r.conns[tunnelKey(ownerID, agentID)]
 	r.mu.RUnlock()
 	if ac == nil {
-		return vaultwire.TunnelFrame{}, errors.New("decrypting node offline")
+		return vaultwire.TunnelFrame{}, errDecryptingNodeOffline
 	}
 	callID := token()[:24]
 	ch := make(chan vaultwire.TunnelFrame, 1)
 	ac.mu.Lock()
 	if ac.closed {
 		ac.mu.Unlock()
-		return vaultwire.TunnelFrame{}, errors.New("decrypting node offline")
+		return vaultwire.TunnelFrame{}, errDecryptingNodeOffline
 	}
 	ac.pending[callID] = ch
 	ac.mu.Unlock()
@@ -205,13 +207,13 @@ func (r *tunnelRegistry) CallMCP(ctx context.Context, ownerID, agentID, tokenID 
 	})
 	if err != nil {
 		ac.close()
-		return vaultwire.TunnelFrame{}, errors.New("decrypting node connection lost")
+		return vaultwire.TunnelFrame{}, errDecryptingNodeDisconnected
 	}
 
 	select {
 	case resp, ok := <-ch:
 		if !ok {
-			return vaultwire.TunnelFrame{}, errors.New("decrypting node disconnected during call")
+			return vaultwire.TunnelFrame{}, errDecryptingNodeDisconnected
 		}
 		return resp, nil
 	case <-ctx.Done():
@@ -864,19 +866,49 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	callCtx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	callCtx, cancel := context.WithTimeout(r.Context(), 310*time.Second)
 	defer cancel()
 	resp, err := s.tunnels.CallMCP(callCtx, rec.OwnerID, rec.AgentID, rec.ID, &rec.Grant, body)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadGateway)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"jsonrpc": "2.0",
-			"error": map[string]any{
-				"code":    -32002,
-				"message": "Your Grexie Vault decrypting node is offline. Start `vault agent serve` on your paired signing device.",
-			},
-		})
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"error": map[string]any{
+					"code":    -32004,
+					"message": "MCP tool call timed out on the decrypting node. The node is online, but the command did not finish before the timeout. For interactive programs like htop, run a non-interactive snapshot command (e.g. top -bn1 or ps aux) or open a PTY stream on /mcp/ssh/ws?mode=shell.",
+				},
+			})
+		case errors.Is(err, context.Canceled):
+			w.WriteHeader(http.StatusRequestTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"error": map[string]any{
+					"code":    -32004,
+					"message": "MCP request canceled before the decrypting node finished.",
+				},
+			})
+		case errors.Is(err, errDecryptingNodeDisconnected):
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"error": map[string]any{
+					"code":    -32002,
+					"message": "Your Grexie Vault decrypting node disconnected during the MCP call. Retry in a moment.",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"error": map[string]any{
+					"code":    -32002,
+					"message": "Your Grexie Vault decrypting node is offline. Start `vault agent serve` on your paired signing device.",
+				},
+			})
+		}
 		return
 	}
 	status := resp.StatusCode

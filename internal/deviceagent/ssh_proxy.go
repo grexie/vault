@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -223,14 +224,16 @@ func (a *Agent) execSSHProxy(ctx context.Context, grant vaultwire.MCPGrant, sess
 	a.mu.Unlock()
 
 	if timeoutSec <= 0 {
-		timeoutSec = 60
+		timeoutSec = 30
 	}
 	if timeoutSec > 300 {
 		timeoutSec = 300
 	}
 	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
+	leaseLimited := false
 	if leaseExp.Before(deadline) {
 		deadline = leaseExp
+		leaseLimited = true
 	}
 	runCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -266,7 +269,29 @@ func (a *Agent) execSSHProxy(ctx context.Context, grant vaultwire.MCPGrant, sess
 	defer close(watchDone)
 	go a.watchLeaseDuringSSH(runCtx, leaseID, kill, watchDone)
 
-	return dialed.Exec(runCtx, command, stdin, 2*1024*1024)
+	res, err := dialed.Exec(runCtx, command, stdin, 2*1024*1024)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			if leaseLimited && !time.Now().Before(leaseExp) {
+				return res, errors.New("SSH lease expired while command was running")
+			}
+			msg := fmt.Sprintf("SSH command timed out after %ds (vault_ssh_exec is non-interactive and waits for the command to exit; for interactive TUIs like htop, run a one-shot command such as 'top -bn1' or 'ps aux', or open a PTY stream on /mcp/ssh/ws?mode=shell)", timeoutSec)
+			if s := strings.TrimSpace(res.Stderr); s != "" {
+				if len(s) > 512 {
+					s = s[:512] + "..."
+				}
+				msg += "; stderr: " + s
+			} else if s := strings.TrimSpace(res.Stdout); s != "" {
+				if len(s) > 512 {
+					s = s[:512] + "..."
+				}
+				msg += "; partial stdout: " + s
+			}
+			return res, errors.New(msg)
+		}
+		return res, err
+	}
+	return res, nil
 }
 
 func (a *Agent) scpUploadSSHProxy(ctx context.Context, grant vaultwire.MCPGrant, session, requestID, identityName, host, user, remotePath, mode, contentBase64 string) (map[string]any, error) {

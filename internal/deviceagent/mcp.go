@@ -1051,7 +1051,7 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "vault_ssh_exec",
-			"description": "Execute a command over SSH directly from the decrypting node using an approved ssh-proxy lease (strict known_hosts verification, optional decrypting-node ~/.ssh/config & ProxyJump; private key never leaves the decrypting node; revoking the lease immediately kills the SSH connection). For interactive or streaming sessions, connect over WebSocket to wsProxyUrl (wss://<vault>/mcp/ssh/ws).",
+			"description": "Execute a non-interactive command over SSH directly from the decrypting node using an approved ssh-proxy lease (strict known_hosts verification, optional decrypting-node ~/.ssh/config & ProxyJump; private key never leaves the decrypting node; revoking the lease immediately kills the SSH connection). Waits for the command to exit (no PTY): do not run interactive TUIs like htop or vim—use a one-shot command (e.g. 'top -bn1', 'ps aux') or connect to wsProxyUrl (wss://<vault>/mcp/ssh/ws?mode=shell) for an interactive PTY.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"command"},
@@ -1061,9 +1061,9 @@ func mcpToolDefinitions() []map[string]any {
 					"identity":        map[string]any{"type": "string", "description": "Optional SSH identity name if multiple ssh-proxy entries exist."},
 					"host":            map[string]any{"type": "string", "description": "Target SSH host matching the approved sshHost."},
 					"user":            map[string]any{"type": "string", "description": "Optional login user (must match approved sshUser if pinned)."},
-					"command":         map[string]any{"type": "string", "description": "Command to execute on the remote host (must match approved sshCommand if pinned)."},
+					"command":         map[string]any{"type": "string", "description": "Non-interactive command to execute on the remote host (must match approved sshCommand if pinned)."},
 					"stdin":           map[string]any{"type": "string", "description": "Optional stdin text sent to the remote command."},
-					"timeout_seconds": map[string]any{"type": "integer", "description": "Command timeout in seconds (1-300, default 60)."},
+					"timeout_seconds": map[string]any{"type": "integer", "description": "Command timeout in seconds (1-300, default 30)."},
 				},
 			},
 		},

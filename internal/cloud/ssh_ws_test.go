@@ -250,6 +250,12 @@ func TestMCPSSHProxyWebSocketProxyJumpScopeAndRevocationKill(t *testing.T) {
 					return
 				}
 			}
+		case cmd == "hang-forever":
+			// Simulates an interactive TUI like htop that ignores stdin EOF and blocks until the connection is killed.
+			t := time.NewTimer(10 * time.Second)
+			defer t.Stop()
+			<-t.C
+			return
 		case strings.HasPrefix(cmd, "scp -t -- "):
 			// Minimal SCP sink fixture.
 			_, _ = ch.Write([]byte{0})
@@ -936,6 +942,22 @@ Host node-1
 		t.Fatal("expected decrypting node to close stream on tampered E2E frame")
 	}
 	e2eFwdWS.Close()
+
+	// 2h. Verify non-exiting vault_ssh_exec command (like interactive htop) times out cleanly
+	// with a clear timeout message instead of falsely reporting "decrypting node is offline".
+	timeoutRes := mcpCall("vault_ssh_exec", map[string]any{
+		"session":         "grokbot-ws-live",
+		"host":            "node-1",
+		"command":         "hang-forever",
+		"timeout_seconds": 1,
+	})
+	if isErr, _ := timeoutRes["isError"].(bool); !isErr {
+		t.Fatalf("expected timeout error from hang-forever, got %+v", timeoutRes)
+	}
+	timeoutText := timeoutRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(timeoutText, "timed out after 1s") || strings.Contains(strings.ToLower(timeoutText), "offline") {
+		t.Fatalf("expected clear timeout error (not offline), got: %q", timeoutText)
+	}
 
 	// 3. Open long-running WebSocket SSH connection and verify REVOKING THE SESSION KILLS THE CONNECTION!
 	liveWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/mcp/ssh/ws?session=grokbot-ws-live&host=node-1&mode=exec&command=sleep-forever", wsHeaders)

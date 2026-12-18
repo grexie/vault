@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -73,18 +75,28 @@ func (a *Agent) runTunnelOnce(ctx context.Context) bool {
 	}
 	conn, _, err := dialer.DialContext(ctx, a.tunnelURL(), headers)
 	if err != nil {
+		if ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "agent tunnel dial failed: %v\n", err)
+		}
 		return false
 	}
 	defer conn.Close()
 
+	var writeMu sync.Mutex
 	conn.SetReadLimit(8 * 1024 * 1024)
 	_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteMessage(websocket.PongMessage, []byte(appData))
+	})
 	conn.SetPongHandler(func(string) error {
 		_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
 		return nil
 	})
 
-	var writeMu sync.Mutex
 	sendFrame := func(frame vaultwire.TunnelFrame) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
@@ -126,6 +138,9 @@ func (a *Agent) runTunnelOnce(ctx context.Context) bool {
 	for {
 		var frame vaultwire.TunnelFrame
 		if err := conn.ReadJSON(&frame); err != nil {
+			if ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "agent tunnel disconnected: %v\n", err)
+			}
 			return true
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
@@ -150,7 +165,7 @@ func (a *Agent) runTunnelOnce(ctx context.Context) bool {
 		case "mcp_call":
 			f := frame
 			go func() {
-				callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				callCtx, cancel := context.WithTimeout(ctx, 310*time.Second)
 				defer cancel()
 				body, status := a.HandleMCP(callCtx, f.Grant, f.Payload)
 				_ = sendFrame(vaultwire.TunnelFrame{
