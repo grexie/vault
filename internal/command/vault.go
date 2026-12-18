@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/grexie/vault/internal/awssts"
 	"github.com/grexie/vault/internal/device"
 	"github.com/grexie/vault/internal/identity"
 	"github.com/grexie/vault/internal/provider"
@@ -22,6 +23,8 @@ import (
 type vaultOptions struct {
 	Config, Identity, Session, Reason, Agent, AgentURL string
 	Duration, Timeout                                  time.Duration
+	STS                                                bool
+	RoleARN, RoleSession, ExternalID                   string
 }
 
 func newVaultCommand(ctx context.Context, args []string) (bool, error) {
@@ -31,12 +34,12 @@ func newVaultCommand(ctx context.Context, args []string) (bool, error) {
 	recognized := func(s string) bool {
 		if !strings.Contains(filepath.Base(os.Args[0]), "remote-ssh-agent") {
 			switch s {
-			case "request", "wait", "status", "revoke", "encrypt", "decrypt", "ensure", "ssh-config", "_ssh-inherited":
+			case "request", "renew", "wait", "status", "revoke", "encrypt", "decrypt", "ensure", "ssh-config", "_ssh-inherited":
 				return true
 			}
 		}
 		switch s {
-		case "agent", "_device-bridge", "ssh", "scp", "pair", "provider", "import", "identity", "run", "aws", "gh", "github", "docker", "cloudflare", "wrangler", "autofill", "browser", "card-cvv", "api", "keychain", "sign", "foundry", "hyperliquid", "browser-wallet":
+		case "agent", "_device-bridge", "ssh", "scp", "pair", "provider", "import", "identity", "run", "aws", "aws-sts", "gh", "github", "docker", "cloudflare", "wrangler", "autofill", "browser", "card-cvv", "api", "keychain", "sign", "foundry", "hyperliquid", "browser-wallet":
 			return true
 		}
 		return false
@@ -57,6 +60,10 @@ func newVaultCommand(ctx context.Context, args []string) (bool, error) {
 	f.StringVar(&o.AgentURL, "agent-url", "", "signing device HTTPS endpoint")
 	f.DurationVar(&o.Duration, "duration", 15*time.Minute, "maximum access duration (up to 48h)")
 	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "approval wait timeout")
+	f.BoolVar(&o.STS, "sts", false, "mint temporary AWS STS credentials instead of releasing long-lived IAM keys")
+	f.StringVar(&o.RoleARN, "role-arn", "", "optional AWS IAM Role ARN for STS AssumeRole")
+	f.StringVar(&o.RoleSession, "role-session", "", "optional AWS STS RoleSessionName")
+	f.StringVar(&o.ExternalID, "external-id", "", "optional AWS STS ExternalId")
 	if e := f.Parse(args); e != nil {
 		return true, e
 	}
@@ -71,8 +78,10 @@ func newVaultCommand(ctx context.Context, args []string) (bool, error) {
 	switch cmd {
 	case "ensure", "ssh-config", "_ssh-inherited":
 		return true, nativeSSHCommand(ctx, o, cmd, tail)
-	case "agent", "_device-bridge", "request", "wait", "status", "revoke", "ssh", "scp", "encrypt", "decrypt":
+	case "agent", "_device-bridge", "request", "renew", "wait", "status", "revoke", "ssh", "scp", "encrypt", "decrypt":
 		return true, managedCommand(ctx, o, cmd, tail)
+	case "aws-sts":
+		return true, awsSTSCommand(ctx, o, tail)
 	case "browser-wallet":
 		return true, browserWalletCommand(ctx, o, tail)
 	case "hyperliquid":
@@ -287,6 +296,51 @@ func wrapVault(ctx context.Context, o vaultOptions, name string, args []string) 
 	if p.CLI == nil {
 		return errors.New("provider has no CLI integration; use autofill")
 	}
+	// If --session points to an active multi-key/bundle lease on the decrypting node,
+	// reuse it across multiple commands without re-prompting or revoking on exit.
+	if o.Session != "" {
+		if saved, err := readManaged(o); err == nil && saved.Pending.Request.Kind == "bundle" {
+			awsMode := ""
+			if name == "aws" && (o.STS || o.RoleARN != "") {
+				awsMode = "sts"
+			}
+			resp, err := fetchBundleCredentials(ctx, o, vaultwire.BundleCredentialQuery{
+				Identity:        o.Identity,
+				IdentityType:    identityType(p),
+				Network:         p.Name,
+				AWSMode:         awsMode,
+				RoleARN:         o.RoleARN,
+				RoleSession:     o.RoleSession,
+				ExternalID:      o.ExternalID,
+				DurationSeconds: int64(o.Duration / time.Second),
+			})
+			if err != nil {
+				return err
+			}
+			var credentials provider.Credentials
+			if resp.STS != nil {
+				fields := map[string]string{
+					"accessKeyId":     resp.STS.AccessKeyID,
+					"secretAccessKey": resp.STS.SecretAccessKey,
+					"sessionToken":    resp.STS.SessionToken,
+				}
+				if resp.STS.Region != "" {
+					fields["region"] = resp.STS.Region
+				}
+				credentials = provider.Credentials{Provider: "aws", Fields: fields}
+			} else if resp.Credentials != nil {
+				credentials = *resp.Credentials
+			} else {
+				return errors.New("no credentials returned from lease")
+			}
+			if e = p.ValidateCredentials(credentials); e != nil {
+				return e
+			}
+			run, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
+			defer cancel()
+			return provider.Run(run, p, credentials, args, os.Stdin, os.Stdout, os.Stderr)
+		}
+	}
 	c, e := loadVault(o)
 	if e != nil {
 		return e
@@ -314,6 +368,39 @@ func wrapVault(ctx context.Context, o vaultOptions, name string, args []string) 
 	}
 	if e = p.ValidateCredentials(credentials); e != nil {
 		return e
+	}
+	if p.Name == "aws" && (o.STS || o.RoleARN != "") {
+		roleARN := o.RoleARN
+		if roleARN == "" {
+			roleARN = credentials.Fields["roleArn"]
+		}
+		extID := o.ExternalID
+		if extID == "" {
+			extID = credentials.Fields["externalId"]
+		}
+		temp, err := awssts.NewClient().Mint(ctx, awssts.SourceCredentials{
+			AccessKeyID:     credentials.Fields["accessKeyId"],
+			SecretAccessKey: credentials.Fields["secretAccessKey"],
+			SessionToken:    credentials.Fields["sessionToken"],
+			Region:          credentials.Fields["region"],
+		}, awssts.Request{
+			RoleARN:         roleARN,
+			RoleSessionName: o.RoleSession,
+			ExternalID:      extID,
+			DurationSeconds: int64(o.Duration / time.Second),
+		})
+		if err != nil {
+			return err
+		}
+		credentials = provider.Credentials{
+			Provider: "aws",
+			Fields: map[string]string{
+				"accessKeyId":     temp.AccessKeyID,
+				"secretAccessKey": temp.SecretAccessKey,
+				"sessionToken":    temp.SessionToken,
+				"region":          temp.Region,
+			},
+		}
 	}
 	run, cancel := context.WithDeadline(ctx, grant.ExpiresAt)
 	defer cancel()

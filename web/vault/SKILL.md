@@ -118,3 +118,47 @@ The popup's Change identity asks for a new connection approval in Vault. Sites c
 `vault --identity NAME hyperliquid balance|positions|orders` uses the public catalogue and official info endpoint without private-key approval. `--address ADDRESS` can inspect a public account directly; `--network testnet` selects testnet and `--dex native|NAME` narrows perpetual DEXs. Default reads include all perpetual DEXs. Do not add unified-account spot and perpetual cash figures together.
 
 `vault --identity NAME --reason TEXT hyperliquid sign --network mainnet|testnet` reads one action envelope from stdin, requests fresh approval and outputs a signed envelope. It never submits. `hyperliquid review --address ADDRESS --network NETWORK` decodes it without signing. Do not log signatures or message bodies unnecessarily. A signing approval does not by itself authorize sending the result to the exchange. Browser login can require EIP-712 terms acceptance; it does not authorize trading enablement, API-wallet delegation, orders or transfers.
+
+## MCP Server (Public OAuth 2.1 + Decrypting Node)
+
+Grexie Vault exposes a public Streamable HTTP MCP endpoint at `https://vault.grexie.com/mcp` with OAuth 2.1 + PKCE discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`).
+
+1. Ensure your paired decrypting node is running `vault agent serve`. It automatically maintains an authenticated outbound WebSocket tunnel to central (`/api/v1/device/agent-tunnel`) without opening any inbound port.
+2. Connect any OAuth-capable MCP client to `https://vault.grexie.com/mcp`. The browser opens `/oauth/authorize`, where you sign in with your passkey, pick your paired decrypting node, and cryptographically sign an `MCPGrant` binding the MCP token to that node.
+3. Available MCP tools (all executed on the paired decrypting node):
+   - `vault_list_identities`: reads the owner-signed public catalog (no secrets).
+   - `vault_request_access`: requests one or up to 32 keys grouped in a single passkey authorization request (`aws-sts`, `credentials`, `ssh`, `age`) for a reusable lease duration (default 30m, up to 48h).
+   - `vault_renew_lease`: requests a passkey-approved renewal on an active or expiring lease.
+   - `vault_lease_status` / `vault_revoke_lease`: inspects or immediately revokes MCP-owned leases.
+   - `vault_get_aws_sts_credentials`: mints temporary AWS STS credentials (`GetSessionToken` or `AssumeRole`) inside the decrypting node; long-lived IAM keys never leave the node.
+   - `vault_get_credential`: obtains a leased credential from an approved bundle (STS-only AWS leases refuse downgrade to direct IAM keys).
+   - `vault_api_request`: performs bounded GitHub or Cloudflare API calls directly inside the decrypting node.
+   - `vault_age_encrypt` / `vault_age_decrypt`: public-key encryption and lease-backed age decryption.
+4. Revoke connected MCP clients anytime in Settings → MCP connections; active MCP leases are immediately dropped on the decrypting node.
+
+## Grouped Multi-Key Leases, Renewals & AWS STS
+
+Group multiple keys into a single passkey approval so reusable leases (e.g., AWS STS + GitHub + Docker + SSH for 30 minutes) can be used across multiple commands without re-prompting:
+
+```sh
+vault request --session deploy-30m \
+  --key ssh:work \
+  --key aws:aws2026:sts \
+  --key github:work \
+  --key docker:ghcr \
+  --duration 30m \
+  --reason 'Deploy release and verify S3 assets'
+
+vault --session deploy-30m aws s3 ls
+vault --session deploy-30m gh pr list
+vault --session deploy-30m aws-sts --identity aws2026 --format credential-process
+
+# Renew an active lease before expiry:
+vault renew --session deploy-30m --duration 30m --reason 'Need 30 more minutes to finish verification'
+
+# Revoke when done:
+vault revoke --session deploy-30m
+```
+
+For AWS temporary credentials with IAM role assumption, pass `--role-arn arn:aws:iam::ACCOUNT:role/ROLE` (or `--key aws:NAME:sts:arn:aws:iam::ACCOUNT:role/ROLE`), optional `--role-session` and `--external-id`, or configure default `roleArn` / `externalId` fields on the AWS identity.
+

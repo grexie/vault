@@ -38,6 +38,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/device/requests/{id}/revoke", s.withDevice(s.deviceRevoke))
 	mux.HandleFunc("POST /api/v1/device/inbox", s.withDevice(s.deviceInbox))
 	mux.HandleFunc("POST /api/v1/device/requests/{id}/receiver", s.withDevice(s.setReceiver))
+	mux.HandleFunc("GET /api/v1/device/agent-tunnel", s.withDevice(s.agentTunnel))
+	mux.HandleFunc("GET /api/v1/agents/online", s.requireSession(s.listOnlineAgents))
+	mux.HandleFunc("POST /api/v1/identities/export-verify", s.requireSession(s.verifyIdentityExport))
 	mux.HandleFunc("POST /api/v1/devices/pair", s.requireSession(s.pairDevice))
 	mux.HandleFunc("POST /api/v1/devices/{id}/revoke", s.requireSession(s.revokeDevice))
 	mux.HandleFunc("GET /api/v1/requests", s.requireSession(s.listRequests))
@@ -173,6 +176,8 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request, session Se
 		fail(w, 409, "Device changed; try again")
 		return
 	}
+	s.tunnels.Disconnect(user.key(), d.Device.ID)
+	s.revokeAgentMCPTokens(r.Context(), user.key(), d.Device.ID)
 	reply(w, 200, map[string]bool{"ok": true})
 }
 func (s *Server) submitRequest(w http.ResponseWriter, r *http.Request, d deviceRecord) {
@@ -189,7 +194,7 @@ func (s *Server) submitRequest(w http.ResponseWriter, r *http.Request, d deviceR
 		return
 	}
 	switch q.Kind {
-	case "create", "lookup", "import", "ssh", "age", "ethereum", "bitcoin", "hyperliquid", "wallet-connect", "wallet-sign", "credentials", "api", "autofill", "keychain-import":
+	case "create", "lookup", "import", "ssh", "age", "ethereum", "bitcoin", "hyperliquid", "wallet-connect", "wallet-sign", "credentials", "api", "autofill", "keychain-import", "bundle":
 	default:
 		fail(w, 400, "Unsupported request type")
 		return
@@ -229,7 +234,7 @@ func (s *Server) submitRequest(w http.ResponseWriter, r *http.Request, d deviceR
 		fail(w, 429, "Active request limit reached; revoke unused sessions")
 		return
 	}
-	state := vaultwire.RequestState{ID: q.ID, OwnerID: d.OwnerID, DeviceID: d.Device.ID, AgentID: q.AgentID, Session: q.Session, Reason: q.Reason, Status: "pending", Signed: in.Signed, Receiver: in.Receiver, ExpiresAt: q.ExpiresAt, ApprovalDeadline: q.ExpiresAt}
+	state := vaultwire.RequestState{ID: q.ID, OwnerID: d.OwnerID, DeviceID: d.Device.ID, AgentID: q.AgentID, Session: q.Session, Reason: q.Reason, RenewOf: q.RenewOf, Status: "pending", Signed: in.Signed, Receiver: in.Receiver, ExpiresAt: q.ExpiresAt, ApprovalDeadline: q.ExpiresAt}
 	if s.store.Put(r.Context(), "requests:"+d.OwnerID, q.ID, 0, state, &state.ExpiresAt) != nil {
 		fail(w, 409, "Request already exists")
 		return

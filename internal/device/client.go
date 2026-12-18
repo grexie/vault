@@ -357,7 +357,34 @@ func (c *Client) Approval(p Pending, state vaultwire.RequestState) (vaultwire.Ap
 	if json.Unmarshal(b, &signed) != nil || vaultwire.Verify(c.Config.OwnerPublic, "approval", signed, &a) != nil {
 		return a, errors.New("owner approval rejected")
 	}
-	if a.RequestID != p.Request.ID || a.RequestHash != vaultwire.Digest(p.Signed.Payload) || a.ReceiverHash != vaultwire.Digest(p.Receiver.Payload) || a.IdentityType != p.Request.IdentityType || a.IdentityID == "" || !time.Now().Before(a.ExpiresAt) || time.Until(a.ExpiresAt) > time.Duration(p.Request.Duration)*time.Second || len(a.Secret) == 0 {
+	if a.RequestID != p.Request.ID || a.RequestHash != vaultwire.Digest(p.Signed.Payload) || a.ReceiverHash != vaultwire.Digest(p.Receiver.Payload) || a.IdentityType != p.Request.IdentityType || !time.Now().Before(a.ExpiresAt) || time.Until(a.ExpiresAt) > time.Duration(p.Request.Duration)*time.Second {
+		return vaultwire.Approval{}, errors.New("approval does not match the requested identity, scope or deadline")
+	}
+	if p.Request.Kind == "bundle" {
+		if len(a.Items) == 0 || len(a.Items) != len(p.Request.Items) {
+			return vaultwire.Approval{}, errors.New("bundle approval items do not match the request")
+		}
+		for i, reqItem := range p.Request.Items {
+			got := a.Items[i]
+			if got.Kind != reqItem.Kind || got.IdentityType != reqItem.IdentityType || got.IdentityID == "" || len(got.Secret) == 0 {
+				return vaultwire.Approval{}, errors.New("bundle approval item does not match the request")
+			}
+			if reqItem.Identity != "" && got.Identity != reqItem.Identity {
+				return vaultwire.Approval{}, errors.New("bundle approval identity name mismatch")
+			}
+			if reqItem.IdentityType == "credentials" && got.Network != reqItem.Network {
+				return vaultwire.Approval{}, errors.New("bundle approval provider mismatch")
+			}
+			if reqItem.AWSMode != "" && got.AWSMode != reqItem.AWSMode {
+				return vaultwire.Approval{}, errors.New("bundle approval AWS mode mismatch")
+			}
+			if reqItem.RoleARN != "" && got.RoleARN != reqItem.RoleARN {
+				return vaultwire.Approval{}, errors.New("bundle approval AWS role ARN mismatch")
+			}
+		}
+		return a, nil
+	}
+	if a.IdentityID == "" || len(a.Secret) == 0 {
 		return vaultwire.Approval{}, errors.New("approval does not match the requested identity, scope or deadline")
 	}
 	return a, nil

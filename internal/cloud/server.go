@@ -43,6 +43,7 @@ type Server struct {
 	vaultMutation sync.Mutex // Serialize encrypted vault changes with approvals in this single-replica service.
 	notifications chan struct{}
 	notified      map[string]time.Time
+	tunnels       *tunnelRegistry
 }
 type rate struct {
 	Start time.Time
@@ -123,7 +124,7 @@ func New(ctx context.Context, cfg Config, store *cloudstore.Store, assets http.H
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, proxies: proxies, store: store, auth: auth, cookie: "__Host-vault-session", rates: map[string]rate{}, notifications: make(chan struct{}, 8), notified: map[string]time.Time{}}
+	s := &Server{cfg: cfg, proxies: proxies, store: store, auth: auth, cookie: "__Host-vault-session", rates: map[string]rate{}, notifications: make(chan struct{}, 8), notified: map[string]time.Time{}, tunnels: newTunnelRegistry()}
 	if cfg.Development && u.Scheme == "http" {
 		s.cookie = "vault-dev-session"
 	}
@@ -158,6 +159,7 @@ func New(ctx context.Context, cfg Config, store *cloudstore.Store, assets http.H
 	mux.HandleFunc("GET /api/v1/vault", s.requireSession(s.getVault))
 	mux.HandleFunc("PUT /api/v1/vault", s.requireSession(s.putVault))
 	s.routes(mux)
+	s.mcpRoutes(mux)
 	if err := s.pushRoutes(ctx, mux); err != nil {
 		return nil, err
 	}

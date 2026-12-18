@@ -58,6 +58,11 @@ func matchesRevocation(q vaultwire.Request, items []identityRevocation) bool {
 		if q.IdentityType == item.Type && (q.Identity == "" || q.Identity == item.Name) && (item.Type != "credentials" || item.Network == q.Network) {
 			return true
 		}
+		for _, bi := range q.Items {
+			if bi.IdentityType == item.Type && (bi.Identity == "" || bi.Identity == item.Name) && (item.Type != "credentials" || item.Network == bi.Network) {
+				return true
+			}
+		}
 	}
 	return false
 }

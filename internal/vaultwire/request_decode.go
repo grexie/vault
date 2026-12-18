@@ -18,8 +18,12 @@ func DecodeRequest(raw []byte) (Request, error) {
 		return q, errors.New("invalid signed request encoding")
 	}
 	allowed := map[string]bool{}
-	for _, name := range []string{"id", "deviceId", "agentId", "session", "reason", "kind", "identity", "identityType", "network", "payload", "duration", "createdAt", "expiresAt", "managed"} {
+	for _, name := range []string{"id", "deviceId", "agentId", "session", "reason", "kind", "identity", "identityType", "network", "payload", "items", "renewOf", "clientName", "duration", "createdAt", "expiresAt", "managed"} {
 		allowed[name] = true
+	}
+	itemAllowed := map[string]bool{}
+	for _, name := range []string{"kind", "identity", "identityType", "network", "awsMode", "roleArn", "roleSession", "externalId"} {
+		itemAllowed[name] = true
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	first, e := d.Token()
@@ -38,6 +42,11 @@ func DecodeRequest(raw []byte) (Request, error) {
 		if d.Decode(&value) != nil {
 			return q, errors.New("invalid signed request field")
 		}
+		if name == "items" && string(bytes.TrimSpace(value)) != "null" {
+			if e := decodeStrictArrayOfObjects(value, itemAllowed); e != nil {
+				return q, e
+			}
+		}
 	}
 	if _, e = d.Token(); e != nil {
 		return q, e
@@ -49,4 +58,41 @@ func DecodeRequest(raw []byte) (Request, error) {
 		return q, errors.New("invalid signed request")
 	}
 	return q, nil
+}
+
+func decodeStrictArrayOfObjects(raw []byte, allowed map[string]bool) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	first, e := d.Token()
+	if e != nil || first != json.Delim('[') {
+		return errors.New("request items must be an array")
+	}
+	for d.More() {
+		tok, e := d.Token()
+		if e != nil || tok != json.Delim('{') {
+			return errors.New("request item must be an object")
+		}
+		seen := map[string]bool{}
+		for d.More() {
+			k, e := d.Token()
+			name, ok := k.(string)
+			if e != nil || !ok || !allowed[name] || seen[name] {
+				return errors.New("duplicate or noncanonical request item field")
+			}
+			seen[name] = true
+			var v json.RawMessage
+			if d.Decode(&v) != nil {
+				return errors.New("invalid request item field")
+			}
+		}
+		if _, e := d.Token(); e != nil {
+			return e
+		}
+	}
+	if _, e := d.Token(); e != nil {
+		return e
+	}
+	if _, e := d.Token(); e != io.EOF {
+		return errors.New("trailing request items data")
+	}
+	return nil
 }

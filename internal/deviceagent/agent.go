@@ -7,11 +7,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rsa"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"io"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -19,42 +16,93 @@ import (
 
 	"filippo.io/age"
 	"filippo.io/age/agessh"
+	"github.com/grexie/vault/internal/awssts"
 	"github.com/grexie/vault/internal/device"
 	"github.com/grexie/vault/internal/hyperliquid"
 	"github.com/grexie/vault/internal/identity"
 	"github.com/grexie/vault/internal/keyparse"
+	"github.com/grexie/vault/internal/provider"
 	"github.com/grexie/vault/internal/vaultwire"
 	"github.com/grexie/vault/internal/walletsign"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
 
+type bundleEntry struct {
+	item  vaultwire.ApprovalItem
+	ring  agent.Agent
+	age   age.Identity
+	creds *provider.Credentials
+}
+
 type lease struct {
 	pending     device.Pending
 	approval    *vaultwire.Approval
 	ring        agent.Agent
 	age         age.Identity
+	bundle      []*bundleEntry
 	used        map[string]time.Time
 	oneShotUsed bool
+	mcpTokenID  string
+	stsClient   *awssts.Client
 }
 type Agent struct {
-	client   *device.Client
-	mu       sync.Mutex
-	leases   map[string]*lease
-	capacity chan struct{}
+	client        *device.Client
+	stsClient     *awssts.Client
+	mu            sync.Mutex
+	leases        map[string]*lease
+	mcpSessions   map[string]string // tokenID+"\x00"+session -> active requestID
+	revokedTokens map[string]time.Time
+	capacity      chan struct{}
 }
 
 func New(c *device.Client) *Agent {
-	return &Agent{client: c, leases: map[string]*lease{}, capacity: make(chan struct{}, 32)}
+	return &Agent{
+		client:        c,
+		stsClient:     awssts.NewClient(),
+		leases:        map[string]*lease{},
+		mcpSessions:   map[string]string{},
+		revokedTokens: map[string]time.Time{},
+		capacity:      make(chan struct{}, 32),
+	}
 }
+
+// SetSTSClient overrides the AWS STS HTTP client (primarily for isolated tests).
+func (a *Agent) SetSTSClient(c *awssts.Client) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.stsClient = c
+}
+
 func (a *Agent) drop(id string) {
 	if l := a.leases[id]; l != nil {
 		clear(l.pending.Private)
 		if l.approval != nil {
 			clear(l.approval.Secret)
+			for i := range l.approval.Items {
+				clear(l.approval.Items[i].Secret)
+			}
 		}
 		if l.ring != nil {
 			l.ring.RemoveAll()
+		}
+		for _, entry := range l.bundle {
+			clear(entry.item.Secret)
+			if entry.ring != nil {
+				entry.ring.RemoveAll()
+			}
+			if entry.creds != nil {
+				for k := range entry.creds.Fields {
+					entry.creds.Fields[k] = ""
+				}
+				entry.creds.Fields = nil
+			}
+		}
+		if l.mcpTokenID != "" && l.pending.Request.Session != "" {
+			key := l.mcpTokenID + "\x00" + l.pending.Request.Session
+			if a.mcpSessions[key] == id {
+				delete(a.mcpSessions, key)
+			}
 		}
 		delete(a.leases, id)
 	}
@@ -68,6 +116,7 @@ func (a *Agent) Close() {
 }
 func (a *Agent) Run(ctx context.Context) {
 	defer a.Close()
+	go a.RunTunnel(ctx)
 	timer := time.NewTicker(time.Second)
 	defer timer.Stop()
 	for {
@@ -97,7 +146,7 @@ func (a *Agent) poll(ctx context.Context) {
 		if decodeErr != nil || !q.Managed || q.AgentID != a.client.Config.Device.ID || state.ID != q.ID || !time.Now().Before(state.ExpiresAt) {
 			continue
 		}
-		if q.Kind != "ssh" && q.Kind != "age" && q.Kind != "ethereum" && q.Kind != "bitcoin" && q.Kind != "hyperliquid" && q.Kind != "wallet-sign" {
+		if q.Kind != "ssh" && q.Kind != "age" && q.Kind != "ethereum" && q.Kind != "bitcoin" && q.Kind != "hyperliquid" && q.Kind != "wallet-sign" && q.Kind != "bundle" {
 			continue
 		}
 		present[q.ID] = true
@@ -120,7 +169,7 @@ func (a *Agent) poll(ctx context.Context) {
 			if a.client.Call(poll, "/api/v1/device/requests/"+q.ID+"/receiver", map[string]any{"receiver": receiver}, nil) != nil {
 				continue
 			}
-			l = &lease{pending: device.Pending{Request: q, Signed: state.Signed, Private: key.Bytes(), Receiver: &receiver}, used: map[string]time.Time{}}
+			l = &lease{pending: device.Pending{Request: q, Signed: state.Signed, Private: key.Bytes(), Receiver: &receiver}, used: map[string]time.Time{}, stsClient: a.stsClient}
 			a.leases[q.ID] = l
 		}
 		if l.approval != nil {
@@ -138,6 +187,26 @@ func (a *Agent) poll(ctx context.Context) {
 			continue
 		}
 		l.approval = &approval
+		l.stsClient = a.stsClient
+		if q.Kind == "bundle" {
+			entries, e := buildBundleEntries(approval)
+			if e != nil {
+				a.drop(q.ID)
+				continue
+			}
+			l.bundle = entries
+			for i := range l.approval.Items {
+				clear(l.approval.Items[i].Secret)
+			}
+			// If this renewal succeeded, update MCP session pointer and retire superseded lease.
+			if l.mcpTokenID != "" && q.Session != "" {
+				a.mcpSessions[l.mcpTokenID+"\x00"+q.Session] = q.ID
+				if q.RenewOf != "" && q.RenewOf != q.ID {
+					a.drop(q.RenewOf)
+				}
+			}
+			continue
+		}
 		if q.Kind == "ssh" || q.Kind == "age" {
 			key, e := keyparse.ParseRaw(approval.Secret, nil)
 			if e != nil {
@@ -240,7 +309,7 @@ func (a *Agent) Handler() http.Handler {
 		}
 		l.used[q.Nonce] = q.ExpiresAt
 		result := vaultwire.RPCResult{Nonce: q.Nonce, RequestHash: vaultwire.Digest(signed.Payload)}
-		result.Data, e = l.execute(q)
+		result.Data, e = l.executeContext(r.Context(), q)
 		if e != nil {
 			result.Error = e.Error()
 			result.Data = nil
@@ -262,54 +331,99 @@ func (a *Agent) Handler() http.Handler {
 	})
 }
 func (l *lease) execute(q vaultwire.RPC) ([]byte, error) {
+	return l.executeContext(context.Background(), q)
+}
+
+func (l *lease) executeContext(ctx context.Context, q vaultwire.RPC) ([]byte, error) {
 	if q.Method == "ping" {
 		return []byte("ready"), nil
 	}
 	spec := l.pending.Request
 	switch q.Method {
-	case "ssh":
-		if spec.Kind != "ssh" || l.ring == nil || len(q.Data) < 5 || len(q.Data) > 262144 || binary.BigEndian.Uint32(q.Data[:4]) != uint32(len(q.Data)-4) || (q.Data[4] != 11 && q.Data[4] != 13) {
+	case "bundle-info":
+		if spec.Kind != "bundle" || l.approval == nil {
+			return nil, errors.New("not a bundle lease")
+		}
+		items := make([]vaultwire.AuthorizedItem, 0, len(l.bundle))
+		for _, entry := range l.bundle {
+			items = append(items, vaultwire.AuthorizedItem{
+				Kind:         entry.item.Kind,
+				Identity:     entry.item.Identity,
+				IdentityID:   entry.item.IdentityID,
+				IdentityType: entry.item.IdentityType,
+				Network:      entry.item.Network,
+				PublicKey:    entry.item.PublicKey,
+				AWSMode:      entry.item.AWSMode,
+				RoleARN:      entry.item.RoleARN,
+			})
+		}
+		return json.Marshal(map[string]any{
+			"requestId": spec.ID,
+			"session":   spec.Session,
+			"expiresAt": l.approval.ExpiresAt,
+			"items":     items,
+		})
+	case "bundle-credential":
+		if spec.Kind != "bundle" {
+			return nil, errors.New("credential operation is outside this approval")
+		}
+		var query vaultwire.BundleCredentialQuery
+		if len(q.Data) > 0 && json.Unmarshal(q.Data, &query) != nil {
+			return nil, errors.New("invalid credential query")
+		}
+		return l.resolveBundleCredential(ctx, query)
+	case "bundle-ssh":
+		if spec.Kind != "bundle" {
 			return nil, errors.New("SSH operation is outside this approval")
 		}
-		// Block SHA-1 RSA requests. OpenSSH sends one of the SHA-2 flags.
-		if q.Data[4] == 13 {
-			var msg struct {
-				Type  byte
-				Key   []byte
-				Data  []byte
-				Flags uint32
-			}
-			if ssh.Unmarshal(q.Data[4:], &msg) != nil {
-				return nil, errors.New("invalid SSH signature request")
-			}
-			pub, e := ssh.ParsePublicKey(msg.Key)
-			if e != nil {
-				return nil, e
-			}
-			if pub.Type() == ssh.KeyAlgoRSA && msg.Flags != uint32(agent.SignatureFlagRsaSha256) && msg.Flags != uint32(agent.SignatureFlagRsaSha512) {
-				return nil, errors.New("RSA requires SHA-256 or SHA-512")
-			}
+		var query vaultwire.BundleSSHQuery
+		if json.Unmarshal(q.Data, &query) != nil {
+			return nil, errors.New("invalid bundle SSH query")
 		}
-		left, right := net.Pipe()
-		defer left.Close()
-		go func() { defer right.Close(); agent.ServeAgent(l.ring, right) }()
-		left.SetDeadline(time.Now().Add(5 * time.Second))
-		if _, e := left.Write(q.Data); e != nil {
-			return nil, e
+		ring, err := l.findBundleRing(query.Identity)
+		if err != nil {
+			return nil, err
 		}
-		header := make([]byte, 4)
-		if _, e := io.ReadFull(left, header); e != nil {
-			return nil, e
+		return executeSSHMessage(ring, query.Message)
+	case "bundle-age":
+		if spec.Kind != "bundle" {
+			return nil, errors.New("age operation is outside this approval")
 		}
-		n := binary.BigEndian.Uint32(header)
-		if n > 262144 {
-			return nil, errors.New("SSH reply too large")
+		var query vaultwire.BundleAgeQuery
+		if json.Unmarshal(q.Data, &query) != nil {
+			return nil, errors.New("invalid bundle age query")
 		}
-		out := make([]byte, 4+int(n))
-		copy(out, header)
-		_, e := io.ReadFull(left, out[4:])
-		return out, e
+		ageID, err := l.findBundleAge(query.Identity)
+		if err != nil {
+			return nil, err
+		}
+		if len(query.Header) > 65536 {
+			return nil, errors.New("age header too large")
+		}
+		return age.DecryptHeader(query.Header, ageID)
+	case "ssh":
+		if spec.Kind == "bundle" {
+			ring, err := l.findBundleRing("")
+			if err != nil {
+				return nil, err
+			}
+			return executeSSHMessage(ring, q.Data)
+		}
+		if spec.Kind != "ssh" || l.ring == nil {
+			return nil, errors.New("SSH operation is outside this approval")
+		}
+		return executeSSHMessage(l.ring, q.Data)
 	case "age":
+		if spec.Kind == "bundle" {
+			ageID, err := l.findBundleAge("")
+			if err != nil {
+				return nil, err
+			}
+			if len(q.Data) > 65536 {
+				return nil, errors.New("age operation is outside this approval")
+			}
+			return age.DecryptHeader(q.Data, ageID)
+		}
 		if spec.Kind != "age" || l.age == nil || len(q.Data) > 65536 {
 			return nil, errors.New("age operation is outside this approval")
 		}

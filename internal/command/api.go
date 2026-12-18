@@ -46,6 +46,24 @@ func apiVault(ctx context.Context, o vaultOptions, args []string) error {
 	if e != nil || u.IsAbs() || u.Host != "" || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || u.Fragment != "" {
 		return errors.New("API path must be relative to the installed provider origin")
 	}
+	if o.Session != "" {
+		if saved, err := readManaged(o); err == nil && saved.Pending.Request.Kind == "bundle" {
+			resp, err := fetchBundleCredentials(ctx, o, vaultwire.BundleCredentialQuery{
+				Identity:     o.Identity,
+				IdentityType: identityType(p),
+				Network:      p.Name,
+			})
+			if err != nil {
+				return err
+			}
+			if resp.Credentials == nil {
+				return errors.New("lease item does not contain HTTP provider credentials")
+			}
+			run, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
+			defer cancel()
+			return runProviderAPIRequest(run, p, *resp.Credentials, method, path, body)
+		}
+	}
 	c, e := loadVault(o)
 	if e != nil {
 		return e
@@ -79,7 +97,11 @@ func apiVault(ctx context.Context, o vaultOptions, args []string) error {
 	run, cancel := context.WithDeadline(ctx, grant.ExpiresAt)
 	defer cancel()
 	go c.Watch(run, pending.Request.ID, cancel)
-	r, e := http.NewRequestWithContext(run, method, p.HTTP.Origin+path, bytes.NewReader(body))
+	return runProviderAPIRequest(run, p, credentials, method, path, body)
+}
+
+func runProviderAPIRequest(ctx context.Context, p provider.Profile, credentials provider.Credentials, method, path string, body []byte) error {
+	r, e := http.NewRequestWithContext(ctx, method, p.HTTP.Origin+path, bytes.NewReader(body))
 	if e != nil {
 		return e
 	}

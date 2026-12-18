@@ -49,9 +49,32 @@ vault --identity work encrypt --output backup.age backup.tar
 vault --identity work --reason 'Verify the requested backup' decrypt --output backup.tar backup.age
 vault --identity work gh pr list
 vault --identity work aws s3 ls
+vault --identity work --sts aws s3 ls
 vault --identity work docker pull registry.example/team/image:tag
 vault --identity work cloudflare deploy
 ```
+
+Multiple keys can be grouped into a single passkey authorization request and reused across commands for the full lease duration (including AWS STS temporary credentials minted inside the decrypting node and passkey-approved lease renewals):
+
+```sh
+vault request --session deploy-30m \
+  --key ssh:work \
+  --key aws:aws2026:sts \
+  --key github:work \
+  --duration 30m \
+  --reason 'Deploy service and verify S3 artifacts'
+vault --session deploy-30m aws s3 ls
+vault --session deploy-30m gh pr list
+vault --session deploy-30m aws-sts --identity aws2026 --format credential-process
+vault renew --session deploy-30m --duration 30m --reason 'Extend deploy verification'
+vault revoke --session deploy-30m
+```
+
+## Public MCP Server (OAuth 2.1 + Decrypting Node)
+
+Vault exposes a public-facing Streamable HTTP MCP endpoint at `/mcp` with standard OAuth 2.1 + PKCE discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`). Connecting an MCP client opens a browser passkey authorization flow that cryptographically binds the MCP token to a specific paired decrypting node (`vault agent serve`) via an owner-signed `MCPGrant`. The decrypting node maintains an outbound device-proof-authenticated WebSocket tunnel to central (`/api/v1/device/agent-tunnel`) and executes MCP tools locally while still requiring normal mobile/tablet/browser passkey decryption for every credential request or renewal.
+
+In the web/mobile app, you can also export private keys directly after a fresh server-verified passkey check in addition to copying public identities.
 
 Encryption uses a signed, encrypted-to-device public-key catalog and needs no approval or lease. Decryption without `--session` asks for one approval bound to the document header, then discards access. An age lease can be requested with `request --access age` and reused with `decrypt --session NAME`.
 

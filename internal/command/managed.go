@@ -127,7 +127,13 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 	f.DurationVar(&o.Duration, "duration", o.Duration, "approval duration, maximum 48h")
 	f.DurationVar(&o.Timeout, "timeout", o.Timeout, "approval wait timeout")
 	noWait := f.Bool("no-wait", false, "submit without waiting")
-	access := f.String("access", "ssh", "ssh or age")
+	access := f.String("access", "ssh", "ssh, age, or bundle")
+	var keys stringsFlag
+	f.Var(&keys, "key", "grouped key specification TYPE[:NAME[:MODE]] (repeatable, e.g. aws:work:sts, ssh:work, github:work)")
+	f.BoolVar(&o.STS, "sts", o.STS, "request AWS STS temporary credentials")
+	f.StringVar(&o.RoleARN, "role-arn", o.RoleARN, "optional AWS IAM Role ARN")
+	f.StringVar(&o.RoleSession, "role-session", o.RoleSession, "optional AWS STS RoleSessionName")
+	f.StringVar(&o.ExternalID, "external-id", o.ExternalID, "optional AWS STS ExternalId")
 	if e := f.Parse(args); e != nil {
 		return e
 	}
@@ -145,8 +151,8 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 	}
 	switch cmd {
 	case "request":
-		if len(strings.TrimSpace(o.Reason)) < 8 || o.Duration < time.Second || o.Duration > 48*time.Hour || (*access != "ssh" && *access != "age") {
-			return errors.New("supply a justification, ssh/age access and a duration from 1s to 48h")
+		if len(strings.TrimSpace(o.Reason)) < 8 || o.Duration < time.Second || o.Duration > 48*time.Hour {
+			return errors.New("supply a justification and a duration from 1s to 48h")
 		}
 		if device.ValidateServer(o.AgentURL) != nil {
 			return errors.New("agent endpoint must use HTTPS or literal loopback")
@@ -154,12 +160,42 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 		if old, e := readManaged(o); e == nil {
 			state, e := c.Status(ctx, old.Pending.Request.ID)
 			if e == nil && (state.Status == "pending" || state.Status == "approved") {
-				return errors.New("session already exists; use wait or revoke")
+				return errors.New("session already exists; use wait, renew or revoke")
 			}
 		}
-		q := requestSpec(o, *access, o.Identity, "ssh", nil)
-		q.Managed = true
-		q.AgentID = o.Agent
+		var q vaultwire.Request
+		if len(keys) > 0 {
+			items := make([]vaultwire.RequestItem, 0, len(keys))
+			for _, ks := range keys {
+				item, err := parseBundleKey(ks)
+				if err != nil {
+					return err
+				}
+				if item.IdentityType == "aws" {
+					if o.RoleARN != "" && item.RoleARN == "" {
+						item.RoleARN = o.RoleARN
+					}
+					if o.RoleSession != "" && item.RoleSession == "" {
+						item.RoleSession = o.RoleSession
+					}
+					if o.ExternalID != "" && item.ExternalID == "" {
+						item.ExternalID = o.ExternalID
+					}
+				}
+				items = append(items, item)
+			}
+			q = requestSpec(o, "bundle", "", "bundle", nil)
+			q.Items = items
+			q.Managed = true
+			q.AgentID = o.Agent
+		} else {
+			if *access != "ssh" && *access != "age" {
+				return errors.New("supply --access ssh|age or one or more --key entries")
+			}
+			q = requestSpec(o, *access, o.Identity, "ssh", nil)
+			q.Managed = true
+			q.AgentID = o.Agent
+		}
 		p, e := c.Submit(ctx, q)
 		if e != nil {
 			return e
@@ -171,9 +207,86 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 			return e
 		}
 		if *noWait {
-			return json.NewEncoder(os.Stdout).Encode(map[string]any{"id": p.Request.ID, "session": p.Request.Session, "status": "pending"})
+			out := map[string]any{"id": p.Request.ID, "session": p.Request.Session, "status": "pending", "kind": p.Request.Kind}
+			if len(p.Request.Items) > 0 {
+				out["items"] = p.Request.Items
+			}
+			return json.NewEncoder(os.Stdout).Encode(out)
 		}
 		return waitManaged(ctx, o, c, s)
+	case "renew":
+		old, e := readManaged(o)
+		if e != nil {
+			return e
+		}
+		if o.Duration < time.Second || o.Duration > 48*time.Hour {
+			return errors.New("duration must be 1s–48h")
+		}
+		reason := strings.TrimSpace(o.Reason)
+		if reason == "" {
+			reason = "Renew session " + old.Pending.Request.Session + ": " + old.Pending.Request.Reason
+		}
+		if len(reason) > 1000 {
+			reason = reason[:1000]
+		}
+		prev := old.Pending.Request
+		q := vaultwire.Request{
+			AgentID:      prev.AgentID,
+			Session:      prev.Session,
+			Reason:       reason,
+			Kind:         prev.Kind,
+			Identity:     prev.Identity,
+			IdentityType: prev.IdentityType,
+			Network:      prev.Network,
+			Payload:      prev.Payload,
+			Items:        prev.Items,
+			RenewOf:      prev.ID,
+			Duration:     int64(o.Duration / time.Second),
+			Managed:      prev.Managed,
+		}
+		p, e := c.Submit(ctx, q)
+		if e != nil {
+			return e
+		}
+		renewed := savedSession{Config: old.Config, Endpoint: old.Endpoint, Pending: p}
+		if *noWait {
+			raw, _ := json.Marshal(renewed)
+			if e = device.SavePrivate(file, raw); e != nil {
+				c.CloseRequest(p.Request.ID)
+				return e
+			}
+			return json.NewEncoder(os.Stdout).Encode(map[string]any{"id": p.Request.ID, "session": p.Request.Session, "renewOf": prev.ID, "status": "pending"})
+		}
+		// Keep old session file intact until renewed request is approved.
+		waitCtx, cancel := context.WithTimeout(ctx, o.Timeout)
+		defer cancel()
+		state, e := c.Wait(waitCtx, p, os.Stderr)
+		if e != nil {
+			c.CloseRequest(p.Request.ID)
+			return e
+		}
+		for {
+			_, e = c.RPC(waitCtx, renewed.Endpoint, p, state, "ping", nil)
+			if !errors.Is(e, device.ErrPending) {
+				break
+			}
+			select {
+			case <-waitCtx.Done():
+				return waitCtx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		if e != nil {
+			return e
+		}
+		raw, _ := json.Marshal(renewed)
+		if e = device.SavePrivate(file, raw); e != nil {
+			return e
+		}
+		if prev.ID != "" && prev.ID != p.Request.ID {
+			_ = c.Revoke(ctx, prev.ID)
+		}
+		return waitManaged(ctx, o, c, renewed)
 	case "wait":
 		s, e := readManaged(o)
 		if e != nil {
@@ -232,6 +345,15 @@ func waitManagedOutput(ctx context.Context, o vaultOptions, c *device.Client, s 
 	}
 	if s.Pending.Request.Kind == "age" {
 		return json.NewEncoder(output).Encode(map[string]any{"session": s.Pending.Request.Session, "status": "approved", "expiresAt": state.ExpiresAt})
+	}
+	if s.Pending.Request.Kind == "bundle" && !bundleHasKind(s.Pending.Request.Items, "ssh") {
+		return json.NewEncoder(output).Encode(map[string]any{
+			"id":        s.Pending.Request.ID,
+			"session":   s.Pending.Request.Session,
+			"status":    "approved",
+			"expiresAt": state.ExpiresAt,
+			"items":     s.Pending.Request.Items,
+		})
 	}
 	socket, e := managedSocket(s)
 	if e != nil {
@@ -585,7 +707,7 @@ func managedCrypt(ctx context.Context, o vaultOptions, cmd string, args []string
 				if e != nil {
 					return nil, e
 				}
-				if saved.Pending.Request.Kind != "age" {
+				if saved.Pending.Request.Kind != "age" && !(saved.Pending.Request.Kind == "bundle" && bundleHasKind(saved.Pending.Request.Items, "age")) {
 					return nil, errors.New("session does not allow age decryption")
 				}
 				p = saved.Pending

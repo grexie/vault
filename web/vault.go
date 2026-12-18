@@ -25,6 +25,10 @@ func VaultHandler() http.Handler {
 			r2 := r.Clone(r.Context())
 			r2.URL.Path = "/app.html"
 			files.ServeHTTP(w, r2)
+		case "/oauth/authorize", "/oauth/authorize/":
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/oauth.html"
+			files.ServeHTTP(w, r2)
 		case "/wasm_exec.js", "/icon-192.png", "/icon-512.png", "/icon-180.png", "/favicon-32.png":
 			legacy.ServeHTTP(w, r)
 		case "/SKILL.md", "/skill.md":

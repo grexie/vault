@@ -26,6 +26,7 @@ check:
 	node --check web/static/app.js
 	node --check web/static/crypto.js
 	node --check web/vault/app.js
+	node --check web/vault/oauth.js
 	node --check web/vault/crypto.js
 	node --check web/vault/sourcify.js
 	node --check web/vault/sw.js
