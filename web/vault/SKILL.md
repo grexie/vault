@@ -134,9 +134,10 @@ Grexie Vault exposes a public Streamable HTTP MCP endpoint at `https://vault.gre
    - `vault_get_credential`: obtains a leased credential from an approved bundle (STS-only AWS leases refuse downgrade to direct IAM keys).
    - `vault_ssh_exec`: executes an SSH command directly from the decrypting node using an approved `ssh-proxy` lease (works even when the MCP caller has no outbound SSH access!). The phone approval explicitly shows the target host, login user, optional `useSshConfig` / `proxyJump` jumphost settings on the decrypting host, optional `sshAllowScp`, optional `sshForwardTargets`, and optional exact `sshCommand` restriction. Strict `known_hosts` host-key verification is enforced on every hop, the SSH private key never leaves the decrypting node, and revoking the lease immediately kills active SSH connections.
    - `vault_scp_upload` / `vault_scp_download`: transfers files over SCP directly from the decrypting node when `sshAllowScp: true` is approved.
-   - **WebSocket SSH Proxy (`wss://vault.grexie.com/mcp/ssh/ws`) & Native `ssh` / `scp` / Port Forwarding**:
+   - **WebSocket SSH Proxy (`wss://vault.grexie.com/mcp/ssh/ws`) & Native `ssh` / `scp` / Port Forwarding (End-to-End Encrypted through Central)**:
      - For streaming exec, interactive PTY shells, SFTP (`mode=subsystem&subsystem=sftp`), SSH port forwarding (`mode=forward&target=host:port`, strictly checked against approved `sshForwardTargets`), or native OpenSSH `ProxyCommand` (`mode=tcp&format=binary`) + `IdentityAgent` (`mode=agent&format=binary`), connect with `Authorization: Bearer <mcp_token>` to the `wsProxyUrl` returned by `vault_request_access` / `vault_lease_status`.
-     - For **native `ssh`, `scp`, and `ssh -L` port forwarding** on machines with blocked outbound port 22 (HTTPS-only egress):
+     - **End-to-end encryption over central**: pass `e2e=1&client_pub=<base64url P-256 ephemeral public key>` on `/mcp/ssh/ws`. The decrypting node signs an ephemeral P-256 ECDH handshake (`ssh-e2e`) with its pinned `agentPublic` key (bound inside the owner-signed `MCPGrant` and returned by `/oauth/token` and MCP `initialize`), deriving directional AES-256-GCM keys with strictly monotonic 64-bit sequence nonces so central only relays opaque ciphertext and cannot read, replay, reorder, or MITM any SSH/SCP/port-forwarding traffic.
+     - For **native `ssh`, `scp`, and `ssh -L` port forwarding** on machines with blocked outbound port 22 (HTTPS-only egress) — E2E encryption is **enabled by default** (optionally set `VAULT_AGENT_PUBLIC` or `--agent-public` for strict client-side key pinning):
        ```sh
        export VAULT_MCP_TOKEN="gxv_..."
        vault ws-ssh --session my-ssh node-1 docker ps
@@ -144,6 +145,7 @@ Grexie Vault exposes a public Streamable HTTP MCP endpoint at `https://vault.gre
        vault ws-scp --session my-ssh ./file.txt node-1:/tmp/file.txt
        vault ws-forward --session my-ssh --host node-1 --listen 127.0.0.1:8080 --target 127.0.0.1:8080
        ```
+     - **End-to-end encrypted MCP tool calls (`vault_e2e_call`)**: any MCP tool (including `vault_ssh_exec`, `vault_scp_upload`, `vault_scp_download`, `vault_get_credential`, `vault_get_aws_sts_credentials`) can also be wrapped in `vault_e2e_call` by sealing `{tool, arguments, replyPublic, nonce}` to the decrypting node's `agentBoxPublic` (`mcp-e2e-req:<token_id>`); the decrypting node returns `{sealed_response}` signed with `agentPublic` (`mcp-e2e-res`) and encrypted to `replyPublic` (`mcp-e2e-res:<nonce>`), hiding tool arguments and outputs from central.
      - Revoking the lease immediately kills every active SSH session, SCP transfer, native `mode=tcp` pipe, and port-forwarded TCP connection.
    - `vault_api_request`: performs bounded GitHub or Cloudflare API calls directly inside the decrypting node.
    - `vault_age_encrypt` / `vault_age_decrypt`: public-key encryption and lease-backed age decryption.

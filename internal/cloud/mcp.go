@@ -741,12 +741,21 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 		reply(w, 500, map[string]string{"error": "server_error"})
 		return
 	}
-	reply(w, 200, map[string]any{
+	resp := map[string]any{
 		"access_token": rawToken,
 		"token_type":   "Bearer",
 		"expires_in":   max(1, int(time.Until(exp).Seconds())),
 		"scope":        strings.Join(rec.Scopes, " "),
-	})
+		"token_id":     rec.TokenID,
+		"agent_id":     rec.AgentID,
+	}
+	if len(grantPayload.AgentPublic) > 0 {
+		resp["agent_public"] = base64.StdEncoding.EncodeToString(grantPayload.AgentPublic)
+	}
+	if len(grantPayload.AgentBoxPublic) > 0 {
+		resp["agent_box_public"] = base64.StdEncoding.EncodeToString(grantPayload.AgentBoxPublic)
+	}
+	reply(w, 200, resp)
 }
 
 func (s *Server) listMCPTokens(w http.ResponseWriter, r *http.Request, session Session, user User) {

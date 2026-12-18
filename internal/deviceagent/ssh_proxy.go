@@ -19,16 +19,92 @@ import (
 )
 
 type activeSSHStream struct {
-	id         string
-	leaseID    string
-	stream     *sshproxy.Stream
-	forward    *sshproxy.ForwardStream
-	agentRing  agent.Agent
-	agentBuf   []byte
-	sendFrame  func(vaultwire.TunnelFrame) error
-	cancel     context.CancelFunc
-	mu         sync.Mutex
-	closed     bool
+	id        string
+	leaseID   string
+	stream    *sshproxy.Stream
+	forward   *sshproxy.ForwardStream
+	agentRing agent.Agent
+	agentBuf  []byte
+	e2e       *vaultwire.E2EStream
+	sendFrame func(vaultwire.TunnelFrame) error
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	closed    bool
+}
+
+func makeE2ESender(streamID string, e2e *vaultwire.E2EStream, rawSend func(vaultwire.TunnelFrame) error) func(vaultwire.TunnelFrame) error {
+	if e2e == nil {
+		return rawSend
+	}
+	// Serialize encryption + tunnel transmission so monotonic sequence numbers
+	// always arrive in exact order even when stdout and stderr pump concurrently.
+	var mu sync.Mutex
+	sendEncrypted := func(inner vaultwire.E2EInnerFrame) error {
+		plain, err := json.Marshal(inner)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		ct, err := e2e.Encrypt(plain)
+		if err != nil {
+			return err
+		}
+		return rawSend(vaultwire.TunnelFrame{ID: streamID, Type: "ssh_data", Payload: ct})
+	}
+	return func(frame vaultwire.TunnelFrame) error {
+		switch frame.Type {
+		case "ssh_data":
+			return sendEncrypted(vaultwire.E2EInnerFrame{Type: "data", Data: frame.Payload})
+		case "ssh_stderr":
+			return sendEncrypted(vaultwire.E2EInnerFrame{Type: "stderr", Data: frame.Payload})
+		case "ssh_exit":
+			return sendEncrypted(vaultwire.E2EInnerFrame{Type: "exit", Code: frame.ExitCode})
+		case "ssh_close":
+			if frame.Error != "" {
+				_ = sendEncrypted(vaultwire.E2EInnerFrame{Type: "error", Err: frame.Error})
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return rawSend(vaultwire.TunnelFrame{ID: streamID, Type: "ssh_close"})
+		default:
+			return rawSend(frame)
+		}
+	}
+}
+
+func (a *Agent) setupE2EStream(streamID, host, mode string, openReq vaultwire.SSHStreamOpen) (*vaultwire.E2EStream, *vaultwire.Signed, error) {
+	if !openReq.E2E {
+		return nil, nil, nil
+	}
+	if !vaultwire.ValidPublic(openReq.ClientPub) {
+		return nil, nil, errors.New("valid clientPub is required for E2E encryption")
+	}
+	nodeKey, err := vaultwire.NewKey()
+	if err != nil {
+		return nil, nil, err
+	}
+	salt, err := vaultwire.RandomSalt()
+	if err != nil {
+		return nil, nil, err
+	}
+	e2e, err := vaultwire.NewE2EStream(nodeKey.Bytes(), openReq.ClientPub, salt, streamID, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	hs := vaultwire.E2EHandshake{
+		StreamID:  streamID,
+		ClientPub: openReq.ClientPub,
+		NodePub:   nodeKey.PublicKey().Bytes(),
+		Salt:      salt,
+		Host:      host,
+		Mode:      mode,
+	}
+	signed, err := vaultwire.Sign(a.client.Config.PrivateKey, "ssh-e2e", hs)
+	if err != nil {
+		return nil, nil, err
+	}
+	return e2e, &signed, nil
 }
 
 func (s *activeSSHStream) close() {
@@ -452,7 +528,22 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 	signer := entry.signer
 	ring := entry.ring
 	pubKey := entry.item.PublicKey
+	hostName := entry.item.SSHHost
 	a.mu.Unlock()
+
+	e2eStream, e2eHandshake, err := a.setupE2EStream(frame.ID, hostName, mode, openReq)
+	if err != nil {
+		failOpen(err.Error())
+		return
+	}
+	emit := makeE2ESender(frame.ID, e2eStream, sendFrame)
+	attachE2EMeta := func(m map[string]any) {
+		if e2eHandshake != nil {
+			m["e2e"] = true
+			m["handshake"] = e2eHandshake
+			m["agentPublic"] = a.client.Config.Device.PublicKey
+		}
+	}
 
 	streamCtx, cancel := context.WithDeadline(ctx, leaseExp)
 
@@ -468,7 +559,8 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 			id:        frame.ID,
 			leaseID:   leaseID,
 			agentRing: ring,
-			sendFrame: sendFrame,
+			e2e:       e2eStream,
+			sendFrame: emit,
 			cancel:    cancel,
 		}
 		kill := func() {
@@ -476,7 +568,7 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 			a.mu.Lock()
 			delete(a.sshStreams, frame.ID)
 			a.mu.Unlock()
-			_ = sendFrame(vaultwire.TunnelFrame{
+			_ = emit(vaultwire.TunnelFrame{
 				ID:    frame.ID,
 				Type:  "ssh_close",
 				Error: "SSH session revoked or expired",
@@ -497,13 +589,15 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 		if len(plan) > 0 {
 			resolvedUser = plan[len(plan)-1].User
 		}
-		meta, _ := json.Marshal(map[string]any{
+		metaMap := map[string]any{
 			"host":      entry.item.SSHHost,
 			"user":      resolvedUser,
 			"publicKey": pubKey,
 			"mode":      "agent",
 			"expiresAt": leaseExp,
-		})
+		}
+		attachE2EMeta(metaMap)
+		meta, _ := json.Marshal(metaMap)
 		if err := sendFrame(vaultwire.TunnelFrame{ID: frame.ID, Type: "ssh_opened", Payload: meta}); err != nil {
 			a.unregisterLeaseConn(leaseID, frame.ID)
 			a.mu.Lock()
@@ -548,17 +642,19 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 		}
 
 		active := &activeSSHStream{
-			id:      frame.ID,
-			leaseID: leaseID,
-			forward: fs,
-			cancel:  cancel,
+			id:        frame.ID,
+			leaseID:   leaseID,
+			forward:   fs,
+			e2e:       e2eStream,
+			sendFrame: emit,
+			cancel:    cancel,
 		}
 		kill := func() {
 			active.close()
 			a.mu.Lock()
 			delete(a.sshStreams, frame.ID)
 			a.mu.Unlock()
-			_ = sendFrame(vaultwire.TunnelFrame{
+			_ = emit(vaultwire.TunnelFrame{
 				ID:    frame.ID,
 				Type:  "ssh_close",
 				Error: "SSH session revoked or expired",
@@ -577,7 +673,7 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 		for _, h := range fs.Hops {
 			hops = append(hops, h.Alias)
 		}
-		meta, _ := json.Marshal(map[string]any{
+		metaMap := map[string]any{
 			"host":          fs.Target.Alias,
 			"resolvedHost":  fs.Target.Address(),
 			"user":          fs.Target.User,
@@ -585,7 +681,9 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 			"mode":          mode,
 			"forwardTarget": openReq.ForwardTarget,
 			"expiresAt":     leaseExp,
-		})
+		}
+		attachE2EMeta(metaMap)
+		meta, _ := json.Marshal(metaMap)
 		if err := sendFrame(vaultwire.TunnelFrame{ID: frame.ID, Type: "ssh_opened", Payload: meta}); err != nil {
 			a.unregisterLeaseConn(leaseID, frame.ID)
 			a.mu.Lock()
@@ -610,7 +708,7 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 				if streamCtx.Err() != nil {
 					errMsg = "SSH session terminated"
 				}
-				_ = sendFrame(vaultwire.TunnelFrame{ID: frame.ID, Type: "ssh_close", Error: errMsg})
+				_ = emit(vaultwire.TunnelFrame{ID: frame.ID, Type: "ssh_close", Error: errMsg})
 			}()
 			buf := make([]byte, 32*1024)
 			for {
@@ -618,7 +716,7 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 				if n > 0 {
 					chunk := make([]byte, n)
 					copy(chunk, buf[:n])
-					if sendErr := sendFrame(vaultwire.TunnelFrame{ID: frame.ID, Type: "ssh_data", Payload: chunk}); sendErr != nil {
+					if sendErr := emit(vaultwire.TunnelFrame{ID: frame.ID, Type: "ssh_data", Payload: chunk}); sendErr != nil {
 						return
 					}
 				}
@@ -653,10 +751,12 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 	}
 
 	active := &activeSSHStream{
-		id:      frame.ID,
-		leaseID: leaseID,
-		stream:  st,
-		cancel:  cancel,
+		id:        frame.ID,
+		leaseID:   leaseID,
+		stream:    st,
+		e2e:       e2eStream,
+		sendFrame: emit,
+		cancel:    cancel,
 	}
 
 	kill := func() {
@@ -664,7 +764,7 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 		a.mu.Lock()
 		delete(a.sshStreams, frame.ID)
 		a.mu.Unlock()
-		_ = sendFrame(vaultwire.TunnelFrame{
+		_ = emit(vaultwire.TunnelFrame{
 			ID:    frame.ID,
 			Type:  "ssh_close",
 			Error: "SSH session revoked or expired",
@@ -684,14 +784,16 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 	for _, h := range dialed.Hops {
 		hops = append(hops, h.Alias)
 	}
-	meta, _ := json.Marshal(map[string]any{
+	metaMap := map[string]any{
 		"host":         dialed.Target.Alias,
 		"resolvedHost": dialed.Target.Address(),
 		"user":         dialed.Target.User,
 		"hops":         hops,
 		"mode":         mode,
 		"expiresAt":    leaseExp,
-	})
+	}
+	attachE2EMeta(metaMap)
+	meta, _ := json.Marshal(metaMap)
 	if err := sendFrame(vaultwire.TunnelFrame{
 		ID:      frame.ID,
 		Type:    "ssh_opened",
@@ -717,7 +819,7 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 			if n > 0 {
 				chunk := make([]byte, n)
 				copy(chunk, buf[:n])
-				if sendErr := sendFrame(vaultwire.TunnelFrame{
+				if sendErr := emit(vaultwire.TunnelFrame{
 					ID:      frame.ID,
 					Type:    frameType,
 					Payload: chunk,
@@ -747,7 +849,7 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 
 		if waitErr == nil || code >= 0 {
 			exitCode := code
-			_ = sendFrame(vaultwire.TunnelFrame{
+			_ = emit(vaultwire.TunnelFrame{
 				ID:       frame.ID,
 				Type:     "ssh_exit",
 				ExitCode: &exitCode,
@@ -757,7 +859,7 @@ func (a *Agent) handleSSHStreamOpen(ctx context.Context, sendFrame func(vaultwir
 		if waitErr != nil && streamCtx.Err() != nil {
 			errMsg = "SSH session terminated"
 		}
-		_ = sendFrame(vaultwire.TunnelFrame{
+		_ = emit(vaultwire.TunnelFrame{
 			ID:    frame.ID,
 			Type:  "ssh_close",
 			Error: errMsg,
@@ -772,13 +874,47 @@ func (a *Agent) handleSSHStreamData(frame vaultwire.TunnelFrame) {
 	if active == nil {
 		return
 	}
+	payload := frame.Payload
+	if active.e2e != nil {
+		plain, err := active.e2e.Decrypt(frame.Payload)
+		if err != nil {
+			a.handleSSHStreamClose(frame)
+			if active.sendFrame != nil {
+				_ = active.sendFrame(vaultwire.TunnelFrame{ID: frame.ID, Type: "ssh_close"})
+			}
+			return
+		}
+		var inner vaultwire.E2EInnerFrame
+		if json.Unmarshal(plain, &inner) != nil {
+			a.handleSSHStreamClose(frame)
+			if active.sendFrame != nil {
+				_ = active.sendFrame(vaultwire.TunnelFrame{ID: frame.ID, Type: "ssh_close"})
+			}
+			return
+		}
+		switch inner.Type {
+		case "data":
+			payload = inner.Data
+		case "resize":
+			a.applySSHStreamResize(active, inner.Cols, inner.Rows)
+			return
+		case "eof":
+			a.applySSHStreamEOF(active)
+			return
+		case "close":
+			a.handleSSHStreamClose(frame)
+			return
+		default:
+			return
+		}
+	}
 	if active.agentRing != nil {
 		active.mu.Lock()
 		if active.closed {
 			active.mu.Unlock()
 			return
 		}
-		active.agentBuf = append(active.agentBuf, frame.Payload...)
+		active.agentBuf = append(active.agentBuf, payload...)
 		for len(active.agentBuf) >= 4 {
 			n := int(binary.BigEndian.Uint32(active.agentBuf[:4]))
 			if n < 1 || n > 262140 {
@@ -812,7 +948,7 @@ func (a *Agent) handleSSHStreamData(frame vaultwire.TunnelFrame) {
 		return
 	}
 	if active.forward != nil && active.forward.Conn != nil {
-		if _, err := active.forward.Conn.Write(frame.Payload); err != nil {
+		if _, err := active.forward.Conn.Write(payload); err != nil {
 			active.close()
 		}
 		return
@@ -820,25 +956,29 @@ func (a *Agent) handleSSHStreamData(frame vaultwire.TunnelFrame) {
 	if active.stream == nil || active.stream.Stdin == nil {
 		return
 	}
-	if _, err := active.stream.Stdin.Write(frame.Payload); err != nil {
+	if _, err := active.stream.Stdin.Write(payload); err != nil {
 		active.close()
 	}
+}
+
+func (a *Agent) applySSHStreamResize(active *activeSSHStream, cols, rows int) {
+	if active == nil || active.stream == nil {
+		return
+	}
+	_ = active.stream.Resize(cols, rows)
 }
 
 func (a *Agent) handleSSHStreamResize(frame vaultwire.TunnelFrame) {
 	a.mu.Lock()
 	active := a.sshStreams[frame.ID]
 	a.mu.Unlock()
-	if active == nil || active.stream == nil {
+	if active == nil || active.e2e != nil {
 		return
 	}
-	_ = active.stream.Resize(frame.Cols, frame.Rows)
+	a.applySSHStreamResize(active, frame.Cols, frame.Rows)
 }
 
-func (a *Agent) handleSSHStreamEOF(frame vaultwire.TunnelFrame) {
-	a.mu.Lock()
-	active := a.sshStreams[frame.ID]
-	a.mu.Unlock()
+func (a *Agent) applySSHStreamEOF(active *activeSSHStream) {
 	if active == nil {
 		return
 	}
@@ -851,6 +991,16 @@ func (a *Agent) handleSSHStreamEOF(frame vaultwire.TunnelFrame) {
 	if active.stream != nil && active.stream.Stdin != nil {
 		_ = active.stream.Stdin.Close()
 	}
+}
+
+func (a *Agent) handleSSHStreamEOF(frame vaultwire.TunnelFrame) {
+	a.mu.Lock()
+	active := a.sshStreams[frame.ID]
+	a.mu.Unlock()
+	if active == nil || active.e2e != nil {
+		return
+	}
+	a.applySSHStreamEOF(active)
 }
 
 func (a *Agent) handleSSHStreamClose(frame vaultwire.TunnelFrame) {

@@ -369,14 +369,16 @@ Host node-1
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 	tokenID := device.RandomID()
 	grant := vaultwire.MCPGrant{
-		TokenID:    tokenID,
-		OwnerID:    user.key(),
-		ClientID:   "grokbot",
-		ClientName: "Grokbot",
-		AgentID:    agentCfg.Device.ID,
-		Scopes:     []string{"vault:read", "vault:request", "vault:renew"},
-		IssuedAt:   time.Now().UTC(),
-		ExpiresAt:  time.Now().UTC().Add(time.Hour),
+		TokenID:        tokenID,
+		OwnerID:        user.key(),
+		ClientID:       "grokbot",
+		ClientName:     "Grokbot",
+		AgentID:        agentCfg.Device.ID,
+		AgentPublic:    agentCfg.Device.PublicKey,
+		AgentBoxPublic: agentCfg.Device.BoxPublic,
+		Scopes:         []string{"vault:read", "vault:request", "vault:renew"},
+		IssuedAt:       time.Now().UTC(),
+		ExpiresAt:      time.Now().UTC().Add(time.Hour),
 	}
 	signedGrant, _ := vaultwire.Sign(ownerKey.Bytes(), "mcp-grant", grant)
 	authW := browserCall("POST", "/api/v1/oauth/authorize/finish", map[string]any{
@@ -408,9 +410,20 @@ Host node-1
 	if err != nil || tokRes.StatusCode != 200 {
 		t.Fatalf("oauth token failed: %v", err)
 	}
-	var tokOut struct{ AccessToken string `json:"access_token"` }
+	var tokOut struct {
+		AccessToken    string `json:"access_token"`
+		TokenID        string `json:"token_id"`
+		AgentPublic    string `json:"agent_public"`
+		AgentBoxPublic string `json:"agent_box_public"`
+	}
 	_ = json.NewDecoder(tokRes.Body).Decode(&tokOut)
 	tokRes.Body.Close()
+	if tokOut.TokenID != tokenID {
+		t.Fatalf("expected token_id %q from /oauth/token, got %q", tokenID, tokOut.TokenID)
+	}
+	if tokOut.AgentPublic != base64.StdEncoding.EncodeToString(agentCfg.Device.PublicKey) || tokOut.AgentBoxPublic != base64.StdEncoding.EncodeToString(agentCfg.Device.BoxPublic) {
+		t.Fatalf("expected pinned agent_public and agent_box_public from /oauth/token")
+	}
 
 	mcpCall := func(tool string, args map[string]any) map[string]any {
 		t.Helper()
@@ -710,6 +723,219 @@ Host node-1
 	if gotStdout != "ECHO:hello-grokbot" || !gotExit {
 		t.Fatalf("unexpected WebSocket SSH echo output: stdout=%q exit=%v", gotStdout, gotExit)
 	}
+
+	// 2e. Verify E2E-encrypted MCP tool `vault_e2e_call` (central only sees ciphertext!).
+	e2eReplyKey, _ := vaultwire.NewKey()
+	e2eNonce := "e2e-nonce-0123456789abcdef"
+	innerArgs, _ := json.Marshal(map[string]any{
+		"session": "grokbot-ws-live",
+		"host":    "node-1",
+		"command": "echo-stdin",
+		"stdin":   "super-secret-e2e-mcp",
+	})
+	innerReqBytes, _ := json.Marshal(vaultwire.MCPE2ERequest{
+		Tool:        "vault_ssh_exec",
+		Arguments:   innerArgs,
+		ReplyPublic: e2eReplyKey.PublicKey().Bytes(),
+		Nonce:       e2eNonce,
+	})
+	sealedReq, err := vaultwire.Seal(agentCfg.Device.BoxPublic, "mcp-e2e-req:"+tokOut.TokenID, innerReqBytes)
+	if err != nil {
+		t.Fatalf("seal E2E MCP request failed: %v", err)
+	}
+	e2eMCPRes := mcpCall("vault_e2e_call", map[string]any{"sealed_request": sealedReq})
+	rawE2EJSON, _ := json.Marshal(e2eMCPRes)
+	if strings.Contains(string(rawE2EJSON), "super-secret-e2e-mcp") || strings.Contains(string(rawE2EJSON), "ECHO:") {
+		t.Fatalf("vault_e2e_call leaked plaintext in outer MCP response: %s", string(rawE2EJSON))
+	}
+	e2eSC := e2eMCPRes["structuredContent"].(map[string]any)
+	sealedRespBytes, _ := json.Marshal(e2eSC["sealed_response"])
+	var sealedResp vaultwire.Envelope
+	if err := json.Unmarshal(sealedRespBytes, &sealedResp); err != nil {
+		t.Fatalf("unmarshal sealed_response failed: %v", err)
+	}
+	openedSignedBytes, err := vaultwire.Open(e2eReplyKey.Bytes(), "mcp-e2e-res:"+e2eNonce, sealedResp)
+	if err != nil {
+		t.Fatalf("open sealed_response failed: %v", err)
+	}
+	var signedE2EResp vaultwire.Signed
+	if err := json.Unmarshal(openedSignedBytes, &signedE2EResp); err != nil {
+		t.Fatal(err)
+	}
+	attackerKey, _ := vaultwire.NewKey()
+	var e2eRespPayload vaultwire.MCPE2EResponse
+	if err := vaultwire.Verify(attackerKey.PublicKey().Bytes(), "mcp-e2e-res", signedE2EResp, &e2eRespPayload); err == nil {
+		t.Fatal("expected E2E MCP response signature verification to fail with wrong key")
+	}
+	if err := vaultwire.Verify(agentCfg.Device.PublicKey, "mcp-e2e-res", signedE2EResp, &e2eRespPayload); err != nil {
+		t.Fatalf("E2E MCP response signature verification failed: %v", err)
+	}
+	if e2eRespPayload.IsError || e2eRespPayload.Nonce != e2eNonce {
+		t.Fatalf("unexpected E2E MCP response: %+v", e2eRespPayload)
+	}
+	var e2eExecOut struct {
+		Stdout string `json:"stdout"`
+	}
+	_ = json.Unmarshal(e2eRespPayload.Result, &e2eExecOut)
+	if e2eExecOut.Stdout != "ECHO:super-secret-e2e-mcp" {
+		t.Fatalf("unexpected E2E MCP exec stdout: %q", e2eExecOut.Stdout)
+	}
+
+	// 2f. Verify E2E-encrypted WebSocket `mode=exec&e2e=1` (JSON mode) through central.
+	e2eClientKey, _ := vaultwire.NewKey()
+	e2ePubParam := base64.RawURLEncoding.EncodeToString(e2eClientKey.PublicKey().Bytes())
+	e2eWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/mcp/ssh/ws?session=grokbot-ws-live&host=node-1&mode=exec&command=echo-stdin&e2e=1&client_pub="+e2ePubParam, wsHeaders)
+	if err != nil {
+		t.Fatalf("E2E WebSocket exec dial failed: %v", err)
+	}
+	var e2eReady struct {
+		Type        string            `json:"type"`
+		E2E         bool              `json:"e2e"`
+		Handshake   *vaultwire.Signed `json:"handshake"`
+		AgentPublic []byte            `json:"agentPublic"`
+	}
+	if err := e2eWS.ReadJSON(&e2eReady); err != nil || e2eReady.Type != "ready" || !e2eReady.E2E || e2eReady.Handshake == nil {
+		t.Fatalf("expected E2E ready handshake, got err=%v ready=%+v", err, e2eReady)
+	}
+	var hs vaultwire.E2EHandshake
+	if err := vaultwire.Verify(attackerKey.PublicKey().Bytes(), "ssh-e2e", *e2eReady.Handshake, &hs); err == nil {
+		t.Fatal("expected E2E handshake verification to fail with attacker key")
+	}
+	if err := vaultwire.Verify(agentCfg.Device.PublicKey, "ssh-e2e", *e2eReady.Handshake, &hs); err != nil {
+		t.Fatalf("E2E handshake verification failed: %v", err)
+	}
+	if !bytes.Equal(hs.ClientPub, e2eClientKey.PublicKey().Bytes()) {
+		t.Fatal("E2E handshake clientPub mismatch")
+	}
+	clientE2E, err := vaultwire.NewE2EStream(e2eClientKey.Bytes(), hs.NodePub, hs.Salt, hs.StreamID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendE2EJSON := func(inner vaultwire.E2EInnerFrame) {
+		t.Helper()
+		plain, _ := json.Marshal(inner)
+		ct, err := clientE2E.Encrypt(plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(ct, []byte("top-secret-ws-payload")) {
+			t.Fatal("E2E ciphertext leaked plaintext")
+		}
+		if err := e2eWS.WriteJSON(map[string]any{"type": "e2e", "data": base64.StdEncoding.EncodeToString(ct)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sendE2EJSON(vaultwire.E2EInnerFrame{Type: "data", Data: []byte("top-secret-ws-payload")})
+	sendE2EJSON(vaultwire.E2EInnerFrame{Type: "eof"})
+
+	var e2eStdout string
+	var e2eGotExit bool
+	for {
+		_, rawMsg, err := e2eWS.ReadMessage()
+		if err != nil {
+			break
+		}
+		if bytes.Contains(rawMsg, []byte("top-secret-ws-payload")) || bytes.Contains(rawMsg, []byte("ECHO:")) {
+			t.Fatalf("central relayed unencrypted stdout on E2E WebSocket: %s", string(rawMsg))
+		}
+		var env struct {
+			Type string `json:"type"`
+			Data string `json:"data"`
+		}
+		if err := json.Unmarshal(rawMsg, &env); err != nil || env.Type != "e2e" {
+			t.Fatalf("expected opaque e2e frame, got %s", string(rawMsg))
+		}
+		ct, _ := base64.StdEncoding.DecodeString(env.Data)
+		plain, err := clientE2E.Decrypt(ct)
+		if err != nil {
+			t.Fatalf("decrypt E2E WS frame failed: %v", err)
+		}
+		var inner vaultwire.E2EInnerFrame
+		_ = json.Unmarshal(plain, &inner)
+		if inner.Type == "data" {
+			e2eStdout += string(inner.Data)
+		}
+		if inner.Type == "exit" && inner.Code != nil && *inner.Code == 0 {
+			e2eGotExit = true
+		}
+	}
+	e2eWS.Close()
+	if e2eStdout != "ECHO:top-secret-ws-payload" || !e2eGotExit {
+		t.Fatalf("unexpected E2E WebSocket exec output: stdout=%q exit=%v", e2eStdout, e2eGotExit)
+	}
+
+	// 2g. Verify E2E-encrypted binary WebSocket `mode=forward&format=binary&e2e=1` + tamper rejection!
+	fwdKey, _ := vaultwire.NewKey()
+	fwdPubParam := base64.RawURLEncoding.EncodeToString(fwdKey.PublicKey().Bytes())
+	e2eFwdWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/mcp/ssh/ws?session=grokbot-ws-live&host=node-1&mode=forward&format=binary&e2e=1&client_pub="+fwdPubParam+"&target="+url.QueryEscape(echoAddr), wsHeaders)
+	if err != nil {
+		t.Fatalf("E2E binary forward WS dial failed: %v", err)
+	}
+	var fwdReady struct {
+		Type      string            `json:"type"`
+		E2E       bool              `json:"e2e"`
+		Handshake *vaultwire.Signed `json:"handshake"`
+	}
+	if err := e2eFwdWS.ReadJSON(&fwdReady); err != nil || fwdReady.Type != "ready" || !fwdReady.E2E || fwdReady.Handshake == nil {
+		t.Fatalf("expected E2E ready JSON frame before binary frames: err=%v ready=%+v", err, fwdReady)
+	}
+	var fwdHS vaultwire.E2EHandshake
+	if err := vaultwire.Verify(agentCfg.Device.PublicKey, "ssh-e2e", *fwdReady.Handshake, &fwdHS); err != nil {
+		t.Fatalf("forward E2E handshake verify failed: %v", err)
+	}
+	fwdE2E, err := vaultwire.NewE2EStream(fwdKey.Bytes(), fwdHS.NodePub, fwdHS.Salt, fwdHS.StreamID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwdReqPlain, _ := json.Marshal(vaultwire.E2EInnerFrame{Type: "data", Data: []byte("ping-e2e-forward")})
+	fwdCT, _ := fwdE2E.Encrypt(fwdReqPlain)
+	if err := e2eFwdWS.WriteMessage(websocket.BinaryMessage, fwdCT); err != nil {
+		t.Fatal(err)
+	}
+	_ = e2eFwdWS.SetReadDeadline(time.Now().Add(3 * time.Second))
+	mt, fwdReplyCT, err := e2eFwdWS.ReadMessage()
+	if err != nil || mt != websocket.BinaryMessage {
+		t.Fatalf("expected encrypted binary reply on E2E forward, got mt=%d err=%v", mt, err)
+	}
+	if bytes.Contains(fwdReplyCT, []byte("ping-e2e-forward")) {
+		t.Fatal("E2E forward reply leaked plaintext")
+	}
+	fwdReplyPlain, err := fwdE2E.Decrypt(fwdReplyCT)
+	if err != nil {
+		t.Fatalf("decrypt E2E forward reply failed: %v", err)
+	}
+	var fwdInner vaultwire.E2EInnerFrame
+	_ = json.Unmarshal(fwdReplyPlain, &fwdInner)
+	if fwdInner.Type != "data" || string(fwdInner.Data) != "ping-e2e-forward" {
+		t.Fatalf("unexpected E2E forward reply: %+v", fwdInner)
+	}
+	// Sending a tampered binary ciphertext frame must make the decrypting node close the stream
+	// (after at most a terminal encrypted error frame, never echoing tampered data).
+	badCT := append([]byte(nil), fwdCT...)
+	badCT[len(badCT)-1] ^= 0x55
+	_ = e2eFwdWS.WriteMessage(websocket.BinaryMessage, badCT)
+	_ = e2eFwdWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+	closedOnTamper := false
+	for {
+		_, wire, err := e2eFwdWS.ReadMessage()
+		if err != nil {
+			closedOnTamper = true
+			break
+		}
+		plain, decErr := fwdE2E.Decrypt(wire)
+		if decErr != nil {
+			t.Fatalf("unexpected undecryptable frame after tamper: %v", decErr)
+		}
+		var inner vaultwire.E2EInnerFrame
+		_ = json.Unmarshal(plain, &inner)
+		if inner.Type == "data" {
+			t.Fatalf("decrypting node echoed data after tampered frame: %+v", inner)
+		}
+	}
+	if !closedOnTamper {
+		t.Fatal("expected decrypting node to close stream on tampered E2E frame")
+	}
+	e2eFwdWS.Close()
 
 	// 3. Open long-running WebSocket SSH connection and verify REVOKING THE SESSION KILLS THE CONNECTION!
 	liveWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/mcp/ssh/ws?session=grokbot-ws-live&host=node-1&mode=exec&command=sleep-forever", wsHeaders)

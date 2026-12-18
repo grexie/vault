@@ -185,15 +185,19 @@ type RequestState struct {
 
 // MCPGrant is signed by the owner's browser approval key during Passkey OAuth 2.1
 // consent and verified by the target decrypting node against its pinned OwnerPublic.
+// AgentPublic and AgentBoxPublic pin the decrypting node's identity and encryption
+// keys so clients can establish zero-MITM end-to-end encryption through central.
 type MCPGrant struct {
-	TokenID    string    `json:"tokenId"`
-	OwnerID    string    `json:"ownerId"`
-	ClientID   string    `json:"clientId"`
-	ClientName string    `json:"clientName"`
-	AgentID    string    `json:"agentId"`
-	Scopes     []string  `json:"scopes"`
-	IssuedAt   time.Time `json:"issuedAt"`
-	ExpiresAt  time.Time `json:"expiresAt"`
+	TokenID        string    `json:"tokenId"`
+	OwnerID        string    `json:"ownerId"`
+	ClientID       string    `json:"clientId"`
+	ClientName     string    `json:"clientName"`
+	AgentID        string    `json:"agentId"`
+	AgentPublic    []byte    `json:"agentPublic,omitempty"`
+	AgentBoxPublic []byte    `json:"agentBoxPublic,omitempty"`
+	Scopes         []string  `json:"scopes"`
+	IssuedAt       time.Time `json:"issuedAt"`
+	ExpiresAt      time.Time `json:"expiresAt"`
 }
 
 // TunnelFrame carries authenticated MCP control/RPC and proxied SSH stream
@@ -218,13 +222,44 @@ type SSHStreamOpen struct {
 	Identity      string `json:"identity,omitempty"`
 	Host          string `json:"host,omitempty"`
 	User          string `json:"user,omitempty"`
-	Mode          string `json:"mode,omitempty"` // "exec", "shell", "subsystem", or "forward"
+	Mode          string `json:"mode,omitempty"` // "exec", "shell", "subsystem", "forward", "tcp", "agent"
 	Command       string `json:"command,omitempty"`
 	Subsystem     string `json:"subsystem,omitempty"`     // e.g. "sftp"
 	ForwardTarget string `json:"forwardTarget,omitempty"` // host:port for mode="forward"
 	Term          string `json:"term,omitempty"`
 	Cols          int    `json:"cols,omitempty"`
 	Rows          int    `json:"rows,omitempty"`
+	E2E           bool   `json:"e2e,omitempty"`       // enable client <-> decrypting-node AES-256-GCM E2E encryption
+	ClientPub     []byte `json:"clientPub,omitempty"` // client's ephemeral P-256 ECDH public key
+}
+
+// E2EInnerFrame is encrypted inside an E2EStream payload so central never sees
+// stdout, stderr, stdin, SCP files, forwarded TCP payloads, or terminal control.
+type E2EInnerFrame struct {
+	Type string `json:"type"` // "data", "stderr", "resize", "eof", "exit", "error", "close"
+	Data []byte `json:"data,omitempty"`
+	Cols int    `json:"cols,omitempty"`
+	Rows int    `json:"rows,omitempty"`
+	Code *int   `json:"code,omitempty"`
+	Err  string `json:"error,omitempty"`
+}
+
+// MCPE2ERequest is sealed to the decrypting node's BoxPublic inside vault_e2e_call
+// so central never sees the inner MCP tool name, arguments, or credentials.
+type MCPE2ERequest struct {
+	Nonce       string `json:"nonce"`
+	Tool        string `json:"tool"`
+	Arguments   []byte `json:"arguments,omitempty"`
+	ReplyPublic []byte `json:"replyPublic"`
+}
+
+// MCPE2EResponse is signed by the decrypting node's PrivateKey ("mcp-e2e-res")
+// and sealed to the caller's ephemeral ReplyPublic key.
+type MCPE2EResponse struct {
+	Nonce   string `json:"nonce"`
+	Result  []byte `json:"result,omitempty"`
+	Error   string `json:"error,omitempty"`
+	IsError bool   `json:"isError,omitempty"`
 }
 
 // BundleCredentialQuery asks a decrypting node for one approved item inside an

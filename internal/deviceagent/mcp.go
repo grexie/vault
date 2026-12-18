@@ -76,6 +76,12 @@ func (a *Agent) verifyMCPGrant(signed *vaultwire.Signed) (vaultwire.MCPGrant, er
 	if grant.TokenID == "" || grant.OwnerID != a.client.Config.OwnerID || grant.AgentID != a.client.Config.Device.ID {
 		return grant, errors.New("MCP grant is not bound to this owner and decrypting node")
 	}
+	if len(grant.AgentPublic) > 0 && !bytes.Equal(grant.AgentPublic, a.client.Config.Device.PublicKey) {
+		return grant, errors.New("MCP grant agentPublic does not match this decrypting node")
+	}
+	if len(grant.AgentBoxPublic) > 0 && !bytes.Equal(grant.AgentBoxPublic, a.client.Config.Device.BoxPublic) {
+		return grant, errors.New("MCP grant agentBoxPublic does not match this decrypting node")
+	}
 	if !time.Now().Before(grant.ExpiresAt) {
 		return grant, errors.New("MCP grant expired")
 	}
@@ -143,8 +149,12 @@ func (a *Agent) HandleMCP(ctx context.Context, grantSigned *vaultwire.Signed, ra
 				"tools": map[string]any{"listChanged": false},
 			},
 			"serverInfo": map[string]any{
-				"name":    "grexie-vault",
-				"version": "1.0.0",
+				"name":           "grexie-vault",
+				"version":        "1.0.0",
+				"tokenId":        grant.TokenID,
+				"agentId":        a.client.Config.Device.ID,
+				"agentPublic":    base64.StdEncoding.EncodeToString(a.client.Config.Device.PublicKey),
+				"agentBoxPublic": base64.StdEncoding.EncodeToString(a.client.Config.Device.BoxPublic),
 			},
 			"instructions": "Grexie Vault MCP server running on your paired decrypting node. Call vault_list_identities to see available public identities, vault_request_access to request one or multiple keys grouped in a single passkey approval (including kind='ssh-proxy' with target sshHost/sshUser/sshCommand/useSshConfig/proxyJump), vault_renew_lease to extend an active lease, vault_ssh_exec (or WebSocket wss://<vault>/mcp/ssh/ws) to run SSH commands directly from the decrypting node without outbound SSH on the caller, and vault_get_aws_sts_credentials / vault_get_credential / vault_api_request / vault_age_decrypt once approved.",
 		})
@@ -176,6 +186,42 @@ func (a *Agent) HandleMCP(ctx context.Context, grantSigned *vaultwire.Signed, ra
 
 func (a *Agent) callMCPTool(ctx context.Context, grant vaultwire.MCPGrant, name string, args json.RawMessage) (any, error) {
 	switch name {
+	case "vault_e2e_call":
+		var in struct {
+			SealedRequest vaultwire.Envelope `json:"sealed_request"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, errors.New("invalid vault_e2e_call arguments")
+		}
+		plain, err := vaultwire.Open(a.client.Config.BoxPrivate, "mcp-e2e-req:"+grant.TokenID, in.SealedRequest)
+		if err != nil {
+			return nil, errors.New("could not decrypt sealed_request")
+		}
+		defer clear(plain)
+		var req vaultwire.MCPE2ERequest
+		if json.Unmarshal(plain, &req) != nil || req.Tool == "" || req.Tool == "vault_e2e_call" || len(req.Nonce) < 16 || len(req.Nonce) > 128 || !vaultwire.ValidPublic(req.ReplyPublic) {
+			return nil, errors.New("invalid decrypted E2E MCP request")
+		}
+		res, toolErr := a.callMCPTool(ctx, grant, req.Tool, req.Arguments)
+		resp := vaultwire.MCPE2EResponse{Nonce: req.Nonce}
+		if toolErr != nil {
+			resp.IsError = true
+			resp.Error = toolErr.Error()
+		} else {
+			resp.Result, _ = json.Marshal(res)
+		}
+		signedResp, err := vaultwire.Sign(a.client.Config.PrivateKey, "mcp-e2e-res", resp)
+		if err != nil {
+			return nil, errors.New("failed to sign E2E response")
+		}
+		signedBytes, _ := json.Marshal(signedResp)
+		defer clear(signedBytes)
+		box, err := vaultwire.Seal(req.ReplyPublic, "mcp-e2e-res:"+req.Nonce, signedBytes)
+		if err != nil {
+			return nil, errors.New("failed to encrypt E2E response")
+		}
+		return map[string]any{"sealed_response": box}, nil
+
 	case "vault_list_identities":
 		if !hasScope(grant, "vault:read") {
 			return nil, errors.New("missing vault:read scope")
@@ -869,6 +915,17 @@ func (a *Agent) requireActiveMCPLease(ctx context.Context, tokenID, requestID, s
 
 func mcpToolDefinitions() []map[string]any {
 	return []map[string]any{
+		{
+			"name":        "vault_e2e_call",
+			"description": "Execute any Vault MCP tool end-to-end encrypted directly between the client and the decrypting node (P-256 ECDH + AES-256-GCM to agentBoxPublic, reply signed by agentPublic and sealed to an ephemeral replyPublic) so central never sees arguments, SSH commands, SCP files, credentials, or outputs.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"sealed_request"},
+				"properties": map[string]any{
+					"sealed_request": map[string]any{"type": "object", "description": "vaultwire.Envelope sealing MCPE2ERequest to agentBoxPublic with context 'mcp-e2e-req:<tokenId>'."},
+				},
+			},
+		},
 		{
 			"name":        "vault_list_identities",
 			"description": "List public metadata of identities in the user's encrypted Vault catalog (names, types, addresses/public keys; never returns secrets).",

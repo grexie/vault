@@ -228,6 +228,7 @@ $("oauth-approve").onclick = () => action($("oauth-approve"), async () => {
   if (prf) new Uint8Array(prf).fill(0);
 
   const clientName = clientMeta.clientName || oauth.clientId || "MCP Client";
+  const agentObj = (vault.devices || []).find(d => d.id === selectedAgent);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
   const grant = await sign(root, "mcp-grant", {
@@ -236,6 +237,8 @@ $("oauth-approve").onclick = () => action($("oauth-approve"), async () => {
     clientId: oauth.clientId,
     clientName,
     agentId: selectedAgent,
+    agentPublic: agentObj?.publicKey || "",
+    agentBoxPublic: agentObj?.boxPublic || "",
     scopes,
     issuedAt: now.toISOString(),
     expiresAt: expiresAt.toISOString(),

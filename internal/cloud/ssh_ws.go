@@ -150,6 +150,21 @@ func (s *Server) handleMCPSSHWS(w http.ResponseWriter, r *http.Request) {
 	cols, _ := strconv.Atoi(q.Get("cols"))
 	rows, _ := strconv.Atoi(q.Get("rows"))
 	binaryFormat := q.Get("format") == "binary"
+	e2eEnabled := q.Get("e2e") == "1" || strings.EqualFold(q.Get("e2e"), "true")
+	var clientPub []byte
+	if e2eEnabled {
+		rawPub := strings.TrimSpace(q.Get("client_pub"))
+		if rawPub == "" {
+			fail(w, 400, "client_pub (base64url P-256 public key) is required when e2e=1")
+			return
+		}
+		var decErr error
+		clientPub, decErr = decodeBase64Flex(rawPub)
+		if decErr != nil || !vaultwire.ValidPublic(clientPub) {
+			fail(w, 400, "client_pub must be a valid P-256 uncompressed public key")
+			return
+		}
+	}
 	openReq := vaultwire.SSHStreamOpen{
 		Session:       strings.TrimSpace(q.Get("session")),
 		RequestID:     strings.TrimSpace(q.Get("request_id")),
@@ -163,6 +178,8 @@ func (s *Server) handleMCPSSHWS(w http.ResponseWriter, r *http.Request) {
 		Term:          strings.TrimSpace(q.Get("term")),
 		Cols:          cols,
 		Rows:          rows,
+		E2E:           e2eEnabled,
+		ClientPub:     clientPub,
 	}
 
 	openCtx, openCancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -204,8 +221,9 @@ func (s *Server) handleMCPSSHWS(w http.ResponseWriter, r *http.Request) {
 		return conn.WriteMessage(websocket.BinaryMessage, b)
 	}
 
-	if !binaryFormat {
-		// Send initial ready event with resolved target host/user/hops metadata.
+	if !binaryFormat || e2eEnabled {
+		// Send initial ready event with resolved target host/user/hops metadata
+		// (and the decrypting node's signed E2EHandshake when e2e=1).
 		readyMsg := map[string]any{"type": "ready"}
 		var meta map[string]any
 		if json.Unmarshal(openedFrame.Payload, &meta) == nil {
@@ -262,6 +280,13 @@ func (s *Server) handleMCPSSHWS(w http.ResponseWriter, r *http.Request) {
 						if err := writeBinary(frame.Payload); err != nil {
 							return
 						}
+					} else if e2eEnabled {
+						if err := writeJSON(map[string]any{
+							"type": "e2e",
+							"data": base64.StdEncoding.EncodeToString(frame.Payload),
+						}); err != nil {
+							return
+						}
 					} else if err := writeJSON(map[string]any{
 						"type": "stdout",
 						"data": base64.StdEncoding.EncodeToString(frame.Payload),
@@ -269,7 +294,7 @@ func (s *Server) handleMCPSSHWS(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				case "ssh_stderr":
-					if !binaryFormat {
+					if !binaryFormat && !e2eEnabled {
 						if err := writeJSON(map[string]any{
 							"type": "stderr",
 							"data": base64.StdEncoding.EncodeToString(frame.Payload),
@@ -278,7 +303,7 @@ func (s *Server) handleMCPSSHWS(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				case "ssh_exit":
-					if !binaryFormat {
+					if !binaryFormat && !e2eEnabled {
 						code := 0
 						if frame.ExitCode != nil {
 							code = *frame.ExitCode
@@ -286,7 +311,7 @@ func (s *Server) handleMCPSSHWS(w http.ResponseWriter, r *http.Request) {
 						_ = writeJSON(map[string]any{"type": "exit", "code": code})
 					}
 				case "ssh_close":
-					if !binaryFormat && frame.Error != "" {
+					if !binaryFormat && !e2eEnabled && frame.Error != "" {
 						_ = writeJSON(map[string]any{"type": "error", "error": frame.Error})
 					}
 					return
@@ -320,7 +345,17 @@ func (s *Server) handleMCPSSHWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			switch in.Type {
+			case "e2e":
+				decoded, err := decodeBase64Flex(in.Data)
+				if err == nil && len(decoded) > 0 {
+					if err := ps.sendData(decoded); err != nil {
+						return
+					}
+				}
 			case "stdin":
+				if e2eEnabled {
+					continue
+				}
 				decoded, err := base64.StdEncoding.DecodeString(in.Data)
 				if err == nil && len(decoded) > 0 {
 					if err := ps.sendData(decoded); err != nil {
@@ -328,20 +363,44 @@ func (s *Server) handleMCPSSHWS(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			case "stdin_text":
+				if e2eEnabled {
+					continue
+				}
 				if len(in.Text) > 0 {
 					if err := ps.sendData([]byte(in.Text)); err != nil {
 						return
 					}
 				}
 			case "resize":
+				if e2eEnabled {
+					continue
+				}
 				if in.Cols > 0 && in.Rows > 0 {
 					_ = ps.sendResize(in.Cols, in.Rows)
 				}
 			case "eof":
+				if e2eEnabled {
+					continue
+				}
 				_ = ps.sendEOF()
 			case "close":
 				return
 			}
 		}
 	}
+}
+
+func decodeBase64Flex(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+	} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) > 0 {
+			return b, nil
+		}
+	}
+	return nil, errors.New("invalid base64 encoding")
 }

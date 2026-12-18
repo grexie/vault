@@ -3,8 +3,11 @@
 package command
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +23,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/grexie/vault/internal/device"
+	"github.com/grexie/vault/internal/vaultwire"
 )
 
 func wsBaseURL(server string) (string, error) {
@@ -53,14 +57,49 @@ func readMCPToken(tokenFile string) (string, error) {
 	return "", errors.New("set VAULT_MCP_TOKEN or supply --token-file")
 }
 
-func dialVaultSSHWS(ctx context.Context, server, token, session, requestID, host, user, identity, mode, target string) (*websocket.Conn, error) {
+func decodeBase64Flex(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+	} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) > 0 {
+			return b, nil
+		}
+	}
+	return nil, errors.New("invalid base64 public key")
+}
+
+// dialVaultSSHWS opens an end-to-end encrypted WebSocket stream through central
+// to the paired decrypting node. Every stream uses ephemeral P-256 ECDH +
+// AES-256-GCM authenticated by the decrypting node's signed "ssh-e2e" handshake
+// so central only relays opaque ciphertext.
+func dialVaultSSHWS(ctx context.Context, server, token, session, requestID, host, user, identity, mode, target, pinnedAgentPub string) (*websocket.Conn, *vaultwire.E2EStream, []byte, error) {
 	base, err := wsBaseURL(server)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
+	var expectedPub []byte
+	if strings.TrimSpace(pinnedAgentPub) != "" {
+		expectedPub, err = decodeBase64Flex(pinnedAgentPub)
+		if err != nil || !vaultwire.ValidPublic(expectedPub) {
+			return nil, nil, nil, errors.New("invalid --agent-public / VAULT_AGENT_PUBLIC key")
+		}
+	}
+
+	clientKey, err := vaultwire.NewKey()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	clientPub := clientKey.PublicKey().Bytes()
+
 	q := url.Values{}
 	q.Set("mode", mode)
 	q.Set("format", "binary")
+	q.Set("e2e", "1")
+	q.Set("client_pub", base64.RawURLEncoding.EncodeToString(clientPub))
 	if session != "" {
 		q.Set("session", session)
 	}
@@ -89,17 +128,73 @@ func dialVaultSSHWS(ctx context.Context, server, token, session, requestID, host
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
 			if len(raw) > 0 {
-				return nil, fmt.Errorf("vault WebSocket SSH proxy refused (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+				return nil, nil, nil, fmt.Errorf("vault WebSocket SSH proxy refused (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 			}
-			return nil, fmt.Errorf("vault WebSocket SSH proxy refused (HTTP %d)", resp.StatusCode)
+			return nil, nil, nil, fmt.Errorf("vault WebSocket SSH proxy refused (HTTP %d)", resp.StatusCode)
 		}
-		return nil, err
+		return nil, nil, nil, err
 	}
-	return conn, nil
+
+	// Read the initial ready JSON frame carrying the decrypting node's signed E2E handshake.
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	var ready struct {
+		Type        string            `json:"type"`
+		E2E         bool              `json:"e2e"`
+		Handshake   *vaultwire.Signed `json:"handshake"`
+		AgentPublic []byte            `json:"agentPublic"`
+		Error       string            `json:"error"`
+	}
+	if err := conn.ReadJSON(&ready); err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, fmt.Errorf("failed reading E2E handshake from decrypting node: %w", err)
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	if ready.Type != "ready" || !ready.E2E || ready.Handshake == nil {
+		_ = conn.Close()
+		if ready.Error != "" {
+			return nil, nil, nil, errors.New(ready.Error)
+		}
+		return nil, nil, nil, errors.New("decrypting node did not establish an E2E encrypted stream")
+	}
+
+	verifyPub := ready.AgentPublic
+	if len(expectedPub) > 0 {
+		if len(ready.AgentPublic) > 0 && !bytes.Equal(expectedPub, ready.AgentPublic) {
+			_ = conn.Close()
+			return nil, nil, nil, errors.New("decrypting node public key does not match pinned agentPublic")
+		}
+		verifyPub = expectedPub
+	}
+	if !vaultwire.ValidPublic(verifyPub) {
+		_ = conn.Close()
+		return nil, nil, nil, errors.New("missing or invalid decrypting node public key in E2E handshake")
+	}
+
+	var hs vaultwire.E2EHandshake
+	if err := vaultwire.Verify(verifyPub, "ssh-e2e", *ready.Handshake, &hs); err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, fmt.Errorf("E2E handshake signature verification failed: %w", err)
+	}
+	if !bytes.Equal(hs.ClientPub, clientPub) || hs.StreamID == "" {
+		_ = conn.Close()
+		return nil, nil, nil, errors.New("E2E handshake binding mismatch")
+	}
+	if hs.Mode != "" && mode != "" && hs.Mode != mode {
+		_ = conn.Close()
+		return nil, nil, nil, errors.New("E2E handshake mode mismatch")
+	}
+
+	e2e, err := vaultwire.NewE2EStream(clientKey.Bytes(), hs.NodePub, hs.Salt, hs.StreamID, false)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, err
+	}
+	return conn, e2e, verifyPub, nil
 }
 
 // wsTCPCommand implements the OpenSSH ProxyCommand helper (`vault _ws-tcp`)
-// that bridges stdin/stdout directly to wss://<server>/mcp/ssh/ws?mode=tcp&format=binary.
+// that bridges stdin/stdout over an E2E-encrypted WebSocket (`mode=tcp&e2e=1&format=binary`).
 func wsTCPCommand(ctx context.Context, o vaultOptions, args []string) error {
 	f := flags("_ws-tcp")
 	server := f.String("server", envDefault("VAULT_SERVER", "https://vault.grexie.com"), "Vault HTTPS origin")
@@ -109,6 +204,7 @@ func wsTCPCommand(ctx context.Context, o vaultOptions, args []string) error {
 	host := f.String("host", "", "target SSH host matching approved sshHost")
 	user := f.String("user", "", "optional SSH user")
 	identity := f.String("identity", o.Identity, "optional SSH identity")
+	agentPublic := f.String("agent-public", envDefault("VAULT_AGENT_PUBLIC", ""), "pinned decrypting node P-256 public key (base64/base64url)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -116,18 +212,33 @@ func wsTCPCommand(ctx context.Context, o vaultOptions, args []string) error {
 	if err != nil {
 		return err
 	}
-	conn, err := dialVaultSSHWS(ctx, *server, tok, *session, *requestID, *host, *user, *identity, "tcp", "")
+	conn, e2e, _, err := dialVaultSSHWS(ctx, *server, tok, *session, *requestID, *host, *user, *identity, "tcp", "", *agentPublic)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
-	return bridgeWSStdio(ctx, conn, os.Stdin, os.Stdout)
+	return bridgeWSStdio(ctx, conn, e2e, os.Stdin, os.Stdout)
 }
 
-func bridgeWSStdio(ctx context.Context, conn *websocket.Conn, in io.Reader, out io.Writer) error {
+func bridgeWSStdio(ctx context.Context, conn *websocket.Conn, e2e *vaultwire.E2EStream, in io.Reader, out io.Writer) error {
 	errCh := make(chan error, 2)
 	var writeMu sync.Mutex
+
+	sendInner := func(inner vaultwire.E2EInnerFrame) error {
+		plain, err := json.Marshal(inner)
+		if err != nil {
+			return err
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		ct, err := e2e.Encrypt(plain)
+		if err != nil {
+			return err
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		return conn.WriteMessage(websocket.BinaryMessage, ct)
+	}
 
 	// WS -> stdout
 	go func() {
@@ -137,11 +248,39 @@ func bridgeWSStdio(ctx context.Context, conn *websocket.Conn, in io.Reader, out 
 				errCh <- err
 				return
 			}
-			if msgType == websocket.BinaryMessage && len(data) > 0 {
-				if _, werr := out.Write(data); werr != nil {
-					errCh <- werr
+			if msgType != websocket.BinaryMessage || len(data) == 0 {
+				continue
+			}
+			if e2e != nil {
+				plain, decErr := e2e.Decrypt(data)
+				if decErr != nil {
+					errCh <- decErr
 					return
 				}
+				var inner vaultwire.E2EInnerFrame
+				if json.Unmarshal(plain, &inner) != nil {
+					errCh <- errors.New("malformed E2E frame from decrypting node")
+					return
+				}
+				switch inner.Type {
+				case "data":
+					if len(inner.Data) > 0 {
+						if _, werr := out.Write(inner.Data); werr != nil {
+							errCh <- werr
+							return
+						}
+					}
+				case "error":
+					if inner.Err != "" {
+						errCh <- errors.New(inner.Err)
+						return
+					}
+				}
+				continue
+			}
+			if _, werr := out.Write(data); werr != nil {
+				errCh <- werr
+				return
 			}
 		}
 	}()
@@ -154,10 +293,15 @@ func bridgeWSStdio(ctx context.Context, conn *websocket.Conn, in io.Reader, out 
 			if n > 0 {
 				chunk := make([]byte, n)
 				copy(chunk, buf[:n])
-				writeMu.Lock()
-				_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-				werr := conn.WriteMessage(websocket.BinaryMessage, chunk)
-				writeMu.Unlock()
+				var werr error
+				if e2e != nil {
+					werr = sendInner(vaultwire.E2EInnerFrame{Type: "data", Data: chunk})
+				} else {
+					writeMu.Lock()
+					_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+					werr = conn.WriteMessage(websocket.BinaryMessage, chunk)
+					writeMu.Unlock()
+				}
 				if werr != nil {
 					errCh <- werr
 					return
@@ -165,9 +309,13 @@ func bridgeWSStdio(ctx context.Context, conn *websocket.Conn, in io.Reader, out 
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
-					writeMu.Lock()
-					_ = conn.WriteJSON(map[string]any{"type": "eof"})
-					writeMu.Unlock()
+					if e2e != nil {
+						_ = sendInner(vaultwire.E2EInnerFrame{Type: "eof"})
+					} else {
+						writeMu.Lock()
+						_ = conn.WriteJSON(map[string]any{"type": "eof"})
+						writeMu.Unlock()
+					}
 					return
 				}
 				errCh <- err
@@ -190,7 +338,7 @@ func bridgeWSStdio(ctx context.Context, conn *websocket.Conn, in io.Reader, out 
 }
 
 // wsForwardCommand listens on a local TCP address and forwards each connection
-// over WebSocket `mode=forward&format=binary` through the decrypting node's SSH direct-tcpip channel.
+// over E2E-encrypted WebSocket `mode=forward&e2e=1&format=binary` through the decrypting node's SSH direct-tcpip channel.
 func wsForwardCommand(ctx context.Context, o vaultOptions, args []string) error {
 	f := flags("ws-forward")
 	server := f.String("server", envDefault("VAULT_SERVER", "https://vault.grexie.com"), "Vault HTTPS origin")
@@ -200,6 +348,7 @@ func wsForwardCommand(ctx context.Context, o vaultOptions, args []string) error 
 	host := f.String("host", "", "target SSH host matching approved sshHost")
 	user := f.String("user", "", "optional SSH user")
 	identity := f.String("identity", o.Identity, "optional SSH identity")
+	agentPublic := f.String("agent-public", envDefault("VAULT_AGENT_PUBLIC", ""), "pinned decrypting node P-256 public key (base64/base64url)")
 	listenAddr := f.String("listen", "127.0.0.1:0", "local loopback listen address")
 	target := f.String("target", "", "remote host:port target in approved sshForwardTargets")
 	if err := f.Parse(args); err != nil {
@@ -222,7 +371,7 @@ func wsForwardCommand(ctx context.Context, o vaultOptions, args []string) error 
 	}
 	defer ln.Close()
 	go func() { <-ctx.Done(); _ = ln.Close() }()
-	fmt.Fprintf(os.Stderr, "Forwarding %s -> %s via %s (WebSocket SSH)\n", ln.Addr().String(), *target, *host)
+	fmt.Fprintf(os.Stderr, "Forwarding %s -> %s via %s (E2E WebSocket SSH)\n", ln.Addr().String(), *target, *host)
 	fmt.Fprintln(os.Stdout, ln.Addr().String())
 
 	for {
@@ -235,50 +384,75 @@ func wsForwardCommand(ctx context.Context, o vaultOptions, args []string) error 
 		}
 		go func(nc net.Conn) {
 			defer nc.Close()
-			ws, err := dialVaultSSHWS(ctx, *server, tok, *session, *requestID, *host, *user, *identity, "forward", *target)
+			ws, e2e, _, err := dialVaultSSHWS(ctx, *server, tok, *session, *requestID, *host, *user, *identity, "forward", *target, *agentPublic)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "forward connection failed:", err)
 				return
 			}
 			defer ws.Close()
-			_ = bridgeWSStdio(ctx, ws, nc, nc)
+			_ = bridgeWSStdio(ctx, ws, e2e, nc, nc)
 		}(c)
 	}
 }
 
 // serveWSAgentSocket exposes a temporary 0600 local Unix SSH_AUTH_SOCK backed
-// by wss://<server>/mcp/ssh/ws?mode=agent&format=binary so native ssh/scp can
-// authenticate without ever possessing the private key or having outbound port 22.
-func serveWSAgentSocket(ctx context.Context, socketPath, server, token, session, requestID, host, user, identity string) (func(), error) {
-	wsConn, err := dialVaultSSHWS(ctx, server, token, session, requestID, host, user, identity, "agent", "")
+// by E2E-encrypted wss://<server>/mcp/ssh/ws?mode=agent&e2e=1&format=binary so
+// native ssh/scp can authenticate without ever possessing the private key or having outbound port 22.
+func serveWSAgentSocket(ctx context.Context, socketPath, server, token, session, requestID, host, user, identity, pinnedAgentPub string) (func(), []byte, error) {
+	wsConn, e2e, verifiedPub, err := dialVaultSSHWS(ctx, server, token, session, requestID, host, user, identity, "agent", "", pinnedAgentPub)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		_ = wsConn.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	if err := os.Chmod(socketPath, 0600); err != nil {
 		_ = ln.Close()
 		_ = wsConn.Close()
-		return nil, err
+		return nil, nil, err
 	}
 
 	var rpcMu sync.Mutex
 	exchange := func(msg []byte) ([]byte, error) {
 		rpcMu.Lock()
 		defer rpcMu.Unlock()
-		_ = wsConn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-		if err := wsConn.WriteMessage(websocket.BinaryMessage, msg); err != nil {
-			return nil, err
-		}
-		_ = wsConn.SetReadDeadline(time.Now().Add(15 * time.Second))
-		_, reply, err := wsConn.ReadMessage()
+		reqPlain, err := json.Marshal(vaultwire.E2EInnerFrame{Type: "data", Data: msg})
 		if err != nil {
 			return nil, err
 		}
-		return reply, nil
+		ct, err := e2e.Encrypt(reqPlain)
+		if err != nil {
+			return nil, err
+		}
+		_ = wsConn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		if err := wsConn.WriteMessage(websocket.BinaryMessage, ct); err != nil {
+			return nil, err
+		}
+		_ = wsConn.SetReadDeadline(time.Now().Add(15 * time.Second))
+		msgType, replyWire, err := wsConn.ReadMessage()
+		if err != nil {
+			return nil, err
+		}
+		if msgType != websocket.BinaryMessage {
+			return nil, errors.New("unexpected non-binary E2E reply from decrypting node")
+		}
+		replyPlain, err := e2e.Decrypt(replyWire)
+		if err != nil {
+			return nil, err
+		}
+		var inner vaultwire.E2EInnerFrame
+		if err := json.Unmarshal(replyPlain, &inner); err != nil {
+			return nil, err
+		}
+		if inner.Type == "error" {
+			return nil, errors.New(inner.Err)
+		}
+		if inner.Type != "data" {
+			return nil, errors.New("unexpected E2E inner frame type on agent channel")
+		}
+		return inner.Data, nil
 	}
 
 	go func() {
@@ -332,11 +506,11 @@ func serveWSAgentSocket(ctx context.Context, socketPath, server, token, session,
 		_ = wsConn.Close()
 		_ = os.Remove(socketPath)
 	}
-	return stop, nil
+	return stop, verifiedPub, nil
 }
 
 // wsSSHCommand runs native `ssh` or `scp` (including `-L` port forwarding!)
-// entirely over HTTPS/WebSocket via vault.grexie.com -> decrypting node.
+// entirely over E2E-encrypted HTTPS/WebSocket via vault.grexie.com -> decrypting node.
 func wsSSHCommand(ctx context.Context, o vaultOptions, tool string, args []string) error {
 	f := flags("ws-" + tool)
 	server := f.String("server", envDefault("VAULT_SERVER", "https://vault.grexie.com"), "Vault HTTPS origin")
@@ -346,6 +520,7 @@ func wsSSHCommand(ctx context.Context, o vaultOptions, tool string, args []strin
 	host := f.String("host", "", "target SSH host matching approved sshHost (defaults to SSH host arg)")
 	user := f.String("user", "", "optional SSH login user")
 	identity := f.String("identity", o.Identity, "optional SSH identity name")
+	agentPublic := f.String("agent-public", envDefault("VAULT_AGENT_PUBLIC", ""), "pinned decrypting node P-256 public key (base64/base64url)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -373,11 +548,16 @@ func wsSSHCommand(ctx context.Context, o vaultOptions, tool string, args []strin
 		return err
 	}
 	sockPath := filepath.Join(tmpDir, "agent.sock")
-	stopAgent, err := serveWSAgentSocket(ctx, sockPath, *server, tok, *session, *requestID, *host, *user, *identity)
+	stopAgent, verifiedPub, err := serveWSAgentSocket(ctx, sockPath, *server, tok, *session, *requestID, *host, *user, *identity, *agentPublic)
 	if err != nil {
 		return err
 	}
 	defer stopAgent()
+
+	pinnedPub := strings.TrimSpace(*agentPublic)
+	if pinnedPub == "" && len(verifiedPub) > 0 {
+		pinnedPub = base64.RawURLEncoding.EncodeToString(verifiedPub)
+	}
 
 	proxyArgs := []string{shellQuoteArg(exe), "_ws-tcp", "--server", shellQuoteArg(*server)}
 	if *session != "" {
@@ -396,6 +576,9 @@ func wsSSHCommand(ctx context.Context, o vaultOptions, tool string, args []strin
 	}
 	if *identity != "" {
 		proxyArgs = append(proxyArgs, "--identity", shellQuoteArg(*identity))
+	}
+	if pinnedPub != "" {
+		proxyArgs = append(proxyArgs, "--agent-public", shellQuoteArg(pinnedPub))
 	}
 
 	var cfgBuf strings.Builder
@@ -422,14 +605,17 @@ func wsSSHCommand(ctx context.Context, o vaultOptions, tool string, args []strin
 
 	cmdArgs := append([]string{"-F", cfgPath}, nativeArgs...)
 	child := exec.CommandContext(ctx, tool, cmdArgs...)
-	env := make([]string, 0, len(os.Environ())+2)
+	env := make([]string, 0, len(os.Environ())+3)
 	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "SSH_AUTH_SOCK=") || strings.HasPrefix(e, "VAULT_MCP_TOKEN=") {
+		if strings.HasPrefix(e, "SSH_AUTH_SOCK=") || strings.HasPrefix(e, "VAULT_MCP_TOKEN=") || strings.HasPrefix(e, "VAULT_AGENT_PUBLIC=") {
 			continue
 		}
 		env = append(env, e)
 	}
 	env = append(env, "SSH_AUTH_SOCK="+sockPath, "VAULT_MCP_TOKEN="+tok)
+	if pinnedPub != "" {
+		env = append(env, "VAULT_AGENT_PUBLIC="+pinnedPub)
+	}
 	child.Env = env
 	child.Stdin = os.Stdin
 	child.Stdout = os.Stdout
