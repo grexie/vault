@@ -23,7 +23,7 @@ func ValidateRequest(q Request) error {
 	if len(q.ClientName) > 120 || strings.ContainsAny(q.ClientName, "\x00\r\n") {
 		return errors.New("invalid client name")
 	}
-	crypto := q.IdentityType == "ssh" || q.IdentityType == "ethereum" || q.IdentityType == "bitcoin"
+	crypto := q.IdentityType == "ssh" || q.IdentityType == "ethereum" || q.IdentityType == "bitcoin" || q.IdentityType == "fortitude"
 	credential := q.IdentityType == "aws" || q.IdentityType == "github" || q.IdentityType == "cloudflare" || q.IdentityType == "docker" || q.IdentityType == "credentials"
 	valid := false
 	switch q.Kind {
@@ -54,7 +54,7 @@ func ValidateRequest(q Request) error {
 		valid = q.IdentityType == "ethereum" && q.Managed && q.Duration == 60 && e == nil
 	case "hyperliquid":
 		valid = q.IdentityType == "ethereum" && q.Managed && (q.Network == "mainnet" || q.Network == "testnet") && q.Duration == 60
-	case "ethereum", "bitcoin":
+	case "ethereum", "bitcoin", "fortitude":
 		valid = q.IdentityType == q.Kind && q.Managed
 	case "create":
 		valid = crypto

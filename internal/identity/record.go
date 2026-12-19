@@ -85,8 +85,15 @@ func Generate(name, kind, network string) (Record, error) {
 			return Record{}, e
 		}
 		return Import(name, kind, network, []byte(wif.String()), nil)
+	case "fortitude":
+		raw, e := GenerateFortitudeSecret()
+		if e != nil {
+			return Record{}, e
+		}
+		defer clear(raw)
+		return Import(name, kind, network, raw, nil)
 	default:
-		return Record{}, errors.New("identity type must be ssh, ethereum or bitcoin")
+		return Record{}, errors.New("identity type must be ssh, ethereum, bitcoin or fortitude")
 	}
 }
 func Import(name, kind, network string, raw, password []byte) (Record, error) {
@@ -155,8 +162,16 @@ func Import(name, kind, network string, raw, password []byte) (Record, error) {
 		if e != nil {
 			return r, e
 		}
+	case "fortitude":
+		pub, e := ParseFortitudeSecret(raw)
+		if e != nil {
+			return r, e
+		}
+		r.Secret = pub.Canonical
+		r.PublicKey = pub.PublicKey
+		r.Address = pub.Address
 	default:
-		return r, errors.New("identity type must be ssh, ethereum or bitcoin")
+		return r, errors.New("identity type must be ssh, ethereum, bitcoin or fortitude")
 	}
 	return r, nil
 }
