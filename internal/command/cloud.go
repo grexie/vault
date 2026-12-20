@@ -29,6 +29,9 @@ func cloudCommand(ctx context.Context, args []string) error {
 	listen := f.String("listen", envDefault("VAULT_LISTEN", "127.0.0.1:8791"), "HTTP listen address behind HTTPS ingress")
 	keyFile := f.String("storage-key-file", os.Getenv("VAULT_STORAGE_KEY_FILE"), "owner-only file containing 32 random bytes")
 	uriFile := f.String("mongodb-uri-file", os.Getenv("VAULT_MONGODB_URI_FILE"), "owner-only MongoDB URI file")
+	dynamoTable := f.String("dynamodb-table", os.Getenv("VAULT_DYNAMODB_TABLE"), "AWS DynamoDB table name (when set, uses DynamoDB instead of MongoDB)")
+	awsRegion := f.String("aws-region", envDefault("AWS_REGION", "eu-west-1"), "AWS region for DynamoDB storage")
+	dynamoEndpoint := f.String("dynamodb-endpoint", os.Getenv("VAULT_DYNAMODB_ENDPOINT"), "optional custom DynamoDB endpoint")
 	trusted := f.String("trusted-proxies", os.Getenv("VAULT_TRUSTED_PROXIES"), "comma-separated trusted ingress peer CIDRs; empty ignores forwarded headers")
 	database := f.String("database", envDefault("VAULT_MONGODB_DATABASE", "grexie_vault"), "MongoDB database")
 	development := f.Bool("development", false, "allow HTTP on a literal loopback origin for isolated tests")
@@ -41,20 +44,28 @@ func cloudCommand(ctx context.Context, args []string) error {
 		return e
 	}
 	defer clear(key)
-	uri, e := cloudstore.ReadSecret(*uriFile, 4096)
-	if e != nil {
-		return e
-	}
-	defer clear(uri)
-	mongoURI := strings.TrimSpace(string(uri))
-	if e = cloudstore.ValidateMongoURI(mongoURI, *privateMongo); e != nil {
-		return e
-	}
 	connect, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	store, e := cloudstore.Connect(connect, mongoURI, *database, key)
-	if e != nil {
-		return errors.New("cannot connect to encrypted MongoDB storage; check local configuration")
+	var store *cloudstore.Store
+	if strings.TrimSpace(*dynamoTable) != "" {
+		store, e = cloudstore.ConnectDynamoDB(connect, *dynamoTable, *awsRegion, *dynamoEndpoint, key)
+		if e != nil {
+			return fmt.Errorf("cannot connect to encrypted DynamoDB storage: %w", e)
+		}
+	} else {
+		uri, err := cloudstore.ReadSecret(*uriFile, 4096)
+		if err != nil {
+			return err
+		}
+		defer clear(uri)
+		mongoURI := strings.TrimSpace(string(uri))
+		if err = cloudstore.ValidateMongoURI(mongoURI, *privateMongo); err != nil {
+			return err
+		}
+		store, e = cloudstore.Connect(connect, mongoURI, *database, key)
+		if e != nil {
+			return errors.New("cannot connect to encrypted MongoDB storage; check local configuration")
+		}
 	}
 	defer store.Close(context.Background())
 	var proxies []string
