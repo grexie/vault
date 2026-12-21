@@ -77,6 +77,30 @@ func operation(in input) (any, error) {
 		return hyperliquid.Review([]byte(in.Data))
 	case "review-ethereum":
 		return identity.ReviewEthereum([]byte(in.Data))
+	case "review-fortitude-verify":
+		var ch identity.FortitudeCustodyChallenge
+		if json.Unmarshal([]byte(in.Data), &ch) != nil {
+			return nil, errors.New("invalid fortitude custody verification request")
+		}
+		parsed, _, _, e := identity.ValidateFortitudeCustodyChallenge(ch)
+		if e != nil {
+			return nil, e
+		}
+		if in.PublicKey != "" && parsed.ReceivingAddress != in.PublicKey {
+			return nil, errors.New("fortitude custody challenge does not match this identity")
+		}
+		return map[string]any{
+			"title": "Verify Fortitude wallet custody",
+			"fields": []map[string]string{
+				{"label": "Identity", "value": in.Name},
+				{"label": "Display ID", "value": parsed.DisplayID},
+				{"label": "Address SHA3-256", "value": parsed.AddressHash},
+				{"label": "Challenge (SHA3/hex)", "value": ch.ChallengeHex[:16] + "…" + ch.ChallengeHex[len(ch.ChallengeHex)-8:]},
+			},
+			"warnings": []string{
+				"Runs ML-KEM-768 decapsulation and key-address re-derivation inside your decrypting node. Zero private keys leave Vault.",
+			},
+		}, nil
 	case "decode-abi":
 		b, e := hex.DecodeString(strings.TrimPrefix(in.Data, "0x"))
 		if e != nil {

@@ -179,7 +179,7 @@ func (a *Agent) poll(ctx context.Context) {
 		if decodeErr != nil || !q.Managed || q.AgentID != a.client.Config.Device.ID || state.ID != q.ID || !time.Now().Before(state.ExpiresAt) {
 			continue
 		}
-		if q.Kind != "ssh" && q.Kind != "age" && q.Kind != "ethereum" && q.Kind != "bitcoin" && q.Kind != "hyperliquid" && q.Kind != "wallet-sign" && q.Kind != "bundle" {
+		if q.Kind != "ssh" && q.Kind != "age" && q.Kind != "ethereum" && q.Kind != "bitcoin" && q.Kind != "hyperliquid" && q.Kind != "wallet-sign" && q.Kind != "fortitude-verify" && q.Kind != "bundle" {
 			continue
 		}
 		present[q.ID] = true
@@ -527,6 +527,24 @@ func (l *lease) executeContext(ctx context.Context, q vaultwire.RPC) ([]byte, er
 		}
 		defer k.Zero()
 		return identity.SignBitcoin(k, q.Data, spec.Network)
+	case "fortitude-verify":
+		if spec.Kind != "fortitude-verify" || vaultwire.ValidateRequest(spec) != nil || !bytes.Equal(q.Data, spec.Payload) || l.oneShotUsed {
+			return nil, errors.New("fortitude verification differs from the approved one-shot request")
+		}
+		l.oneShotUsed = true
+		defer clear(l.approval.Secret)
+		var ch identity.FortitudeCustodyChallenge
+		if json.Unmarshal(q.Data, &ch) != nil {
+			return nil, errors.New("invalid fortitude verification challenge")
+		}
+		proof, e := identity.VerifyFortitudeCustody(l.approval.Secret, ch)
+		if e != nil {
+			return nil, e
+		}
+		if proof.ReceivingAddress != l.approval.PublicKey {
+			return nil, errors.New("fortitude wallet does not match approved public identity")
+		}
+		return json.Marshal(proof)
 	}
 	return nil, errors.New("unsupported device operation")
 }

@@ -39,7 +39,7 @@ func newVaultCommand(ctx context.Context, args []string) (bool, error) {
 			}
 		}
 		switch s {
-		case "agent", "_device-bridge", "ssh", "scp", "ws-ssh", "ws-scp", "ws-forward", "_ws-tcp", "pair", "provider", "import", "identity", "run", "aws", "aws-sts", "gh", "github", "docker", "cloudflare", "wrangler", "autofill", "browser", "card-cvv", "api", "keychain", "sign", "foundry", "hyperliquid", "browser-wallet":
+		case "agent", "_device-bridge", "ssh", "scp", "ws-ssh", "ws-scp", "ws-forward", "_ws-tcp", "pair", "provider", "import", "identity", "run", "aws", "aws-sts", "gh", "github", "docker", "cloudflare", "wrangler", "autofill", "browser", "card-cvv", "api", "keychain", "sign", "foundry", "hyperliquid", "browser-wallet", "fortitude":
 			return true
 		}
 		return false
@@ -96,6 +96,8 @@ func newVaultCommand(ctx context.Context, args []string) (bool, error) {
 		return true, hyperliquidVault(ctx, o, tail)
 	case "sign":
 		return true, signVault(ctx, o, tail)
+	case "fortitude":
+		return true, fortitudeVault(ctx, o, tail)
 	case "foundry":
 		return true, foundryVault(ctx, o, tail)
 	case "keychain":
@@ -425,6 +427,9 @@ func importVault(ctx context.Context, o vaultOptions, args []string) error {
 	if args[0] == "ethereum" {
 		return importEthereumVault(ctx, o, args[1:])
 	}
+	if args[0] == "fortitude" {
+		return importFortitudeVault(ctx, o, args[1:])
+	}
 	name := provider.Alias(args[0])
 	f := flags("import")
 	identityName := f.String("name", o.Identity, "new identity name (required)")
@@ -506,7 +511,7 @@ func approveIdentityImport(ctx context.Context, client *device.Client, o vaultOp
 		return errors.New("invalid identity import confirmation")
 	}
 	defer clear(saved.Secret)
-	if saved.ID != record.ID || saved.Name != record.Name || saved.Type != record.Type || saved.Network != record.Network || saved.Address != record.Address || saved.PublicKey != record.PublicKey || len(saved.Secret) != 0 || saved.Threshold || len(saved.Owners) != 0 {
+	if saved.ID != record.ID || saved.Name != record.Name || saved.Type != record.Type || saved.Network != record.Network || saved.Address != record.Address || saved.AddressHash != record.AddressHash || saved.PublicKey != record.PublicKey || len(saved.Secret) != 0 || saved.Threshold || len(saved.Owners) != 0 {
 		return errors.New("import confirmation does not match the requested public identity")
 	}
 	fmt.Fprintln(os.Stderr, "Identity import approved and saved in the encrypted vault.")
@@ -515,7 +520,7 @@ func approveIdentityImport(ctx context.Context, client *device.Client, o vaultOp
 func identityVault(ctx context.Context, o vaultOptions, args []string) error {
 	f := flags("identity")
 	kind := f.String("type", "", "identity type")
-	network := f.String("network", "mainnet", "Bitcoin network")
+	network := f.String("network", "mainnet", "Bitcoin or Fortitude network")
 	if len(args) == 0 {
 		return errors.New("usage: vault identity list | create --type TYPE")
 	}
@@ -560,8 +565,15 @@ func identityVault(ctx context.Context, o vaultOptions, args []string) error {
 	if e != nil {
 		return e
 	}
-	if !json.Valid(result) {
+	var created identity.Record
+	if json.Unmarshal(result, &created) != nil || len(created.Secret) != 0 {
 		return errors.New("invalid public identity response")
+	}
+	if created.Type == "fortitude" {
+		parsed, e := identity.ParseFortitudeReceivingAddress(created.PublicKey)
+		if e != nil || created.Address != parsed.DisplayID || created.AddressHash != parsed.AddressHash {
+			return errors.New("created fortitude identity failed public address consistency check")
+		}
 	}
 	_, e = fmt.Fprintln(os.Stdout, string(result))
 	return e

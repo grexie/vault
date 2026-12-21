@@ -22,16 +22,17 @@ import (
 // Record exists only inside browser-encrypted account data and password backups.
 // Server API models intentionally have no field of this type.
 type Record struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Type      string    `json:"type"`
-	Network   string    `json:"network,omitempty"`
-	PublicKey string    `json:"publicKey"`
-	Address   string    `json:"address,omitempty"`
-	Secret    []byte    `json:"secret"`
-	CreatedAt time.Time `json:"createdAt"`
-	Owners    []string  `json:"owners,omitempty"`
-	Threshold bool      `json:"threshold,omitempty"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Type        string    `json:"type"`
+	Network     string    `json:"network,omitempty"`
+	PublicKey   string    `json:"publicKey"`
+	Address     string    `json:"address,omitempty"`
+	AddressHash string    `json:"addressHash,omitempty"`
+	Secret      []byte    `json:"secret"`
+	CreatedAt   time.Time `json:"createdAt"`
+	Owners      []string  `json:"owners,omitempty"`
+	Threshold   bool      `json:"threshold,omitempty"`
 }
 
 func newRecord(name, kind, network string) (Record, error) {
@@ -163,13 +164,17 @@ func Import(name, kind, network string, raw, password []byte) (Record, error) {
 			return r, e
 		}
 	case "fortitude":
+		if e := ValidateFortitudeNetwork(network); e != nil {
+			return r, e
+		}
 		pub, e := ParseFortitudeSecret(raw)
 		if e != nil {
 			return r, e
 		}
 		r.Secret = pub.Canonical
-		r.PublicKey = pub.PublicKey
-		r.Address = pub.Address
+		r.PublicKey = pub.ReceivingAddress
+		r.Address = pub.DisplayID
+		r.AddressHash = pub.AddressHash
 	default:
 		return r, errors.New("identity type must be ssh, ethereum, bitcoin or fortitude")
 	}
@@ -202,8 +207,11 @@ func Validate(r Record) error {
 	if e != nil {
 		return e
 	}
-	if v.PublicKey != r.PublicKey || v.Address != r.Address {
+	if v.PublicKey != r.PublicKey || v.Address != r.Address || v.AddressHash != r.AddressHash {
 		return errors.New("backup public identity does not match its private key")
+	}
+	if r.Type == "fortitude" && (r.AddressHash == "" || !strings.HasPrefix(r.PublicKey, fortShieldedPrefix) || !strings.HasPrefix(r.Address, fortAddressHRP+"1")) {
+		return errors.New("invalid fortitude public identity metadata")
 	}
 	return nil
 }

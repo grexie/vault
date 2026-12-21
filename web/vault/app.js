@@ -348,6 +348,7 @@ function glyphSymbol(type) {
     case "docker": return "DK";
     case "ethereum": return "◇";
     case "bitcoin": return "₿";
+    case "fortitude": return "⚡";
     case "login": return "⌘";
     case "payment-card": return "▭";
     default: return "🔑";
@@ -454,18 +455,39 @@ function render() {
     const details = node("div", undefined, "identity-details");
     const title = node("h2", identity.name);
     title.append(node("span", identity.type + (identity.threshold ? " · all owners" : ""), "badge"));
-    details.append(title, node("p", identity.address || identity.publicKey));
+    if (identity.type === "fortitude") {
+      const recv = identity.publicKey || "";
+      const preview = recv.length > 36 ? recv.slice(0, 22) + "…" + recv.slice(-10) : recv;
+      details.append(title, node("p", identity.address || ""), node("p", preview, "fine-print"));
+    } else {
+      details.append(title, node("p", identity.address || identity.publicKey));
+    }
 
     const actions = node("div", undefined, "identity-actions");
-    const copy = node("button", "Copy", "text-button");
-    copy.onclick = () => action(copy, async () => {
-      await navigator.clipboard.writeText(identity.type === "ssh" ? identity.publicKey : identity.address || identity.publicKey);
-      toast("Public identity copied");
-    });
+    if (identity.type === "fortitude") {
+      const copyRecv = node("button", "Copy forts1:", "text-button");
+      copyRecv.onclick = () => action(copyRecv, async () => {
+        await navigator.clipboard.writeText(identity.publicKey || "");
+        toast("Fortitude receiving address copied");
+      });
+      const copyId = node("button", "Copy fort1", "text-button");
+      copyId.onclick = () => action(copyId, async () => {
+        await navigator.clipboard.writeText(identity.address || "");
+        toast("Fortitude display ID copied");
+      });
+      actions.append(copyRecv, copyId);
+    } else {
+      const copy = node("button", "Copy", "text-button");
+      copy.onclick = () => action(copy, async () => {
+        await navigator.clipboard.writeText(identity.type === "ssh" ? identity.publicKey : identity.address || identity.publicKey);
+        toast("Public identity copied");
+      });
 
-    const expBtn = node("button", "Export", "text-button accent-text");
-    expBtn.setAttribute("aria-label", `Export ${identity.name}`);
-    expBtn.onclick = () => action(expBtn, () => exportPrivateKey(identity));
+      const expBtn = node("button", "Export", "text-button accent-text");
+      expBtn.setAttribute("aria-label", `Export ${identity.name}`);
+      expBtn.onclick = () => action(expBtn, () => exportPrivateKey(identity));
+      actions.append(copy, expBtn);
+    }
 
     const remove = node("button", "Delete", "text-button danger-text");
     remove.setAttribute("aria-label", `Delete ${identity.name}`);
@@ -482,7 +504,7 @@ function render() {
         return "Identity deleted and access revoked";
       },
     );
-    actions.append(copy, expBtn, remove);
+    actions.append(remove);
     card.append(glyph, details, actions);
     list.append(card);
   }
@@ -529,6 +551,7 @@ function render() {
 
 // Passkey-verified private key export on mobile, tablet, or desktop browser.
 async function exportPrivateKey(identity) {
+  if (identity.type === "fortitude") throw new Error("Plaintext export is disabled for Fortitude wallets; use encrypted Vault backups instead");
   if (identity.threshold) throw new Error("Threshold shares cannot be exported as a single private key");
   const {credential, verification} = await freshPasskey("export:" + identity.id);
   const prf = credential.getClientExtensionResults().prf?.results?.first;
@@ -649,12 +672,14 @@ for (const b of document.querySelectorAll("[data-mode]")) b.onclick = () => setM
 let providers;
 async function updateType() {
   const type = $("identity-type").value;
-  const isKey = ["ssh", "ethereum", "bitcoin"].includes(type);
+  const isKey = ["ssh", "ethereum", "bitcoin", "fortitude"].includes(type);
   $("identity-title").textContent = !isKey ? "Add credentials" : mode === "import" ? "Import an identity" : "Create an identity";
   $("identity-modes").hidden = !isKey;
   $("import-note").hidden = !isKey || mode !== "import";
   $("save-identity").textContent = mode === "import" ? "Encrypt and save identity" : "Create identity";
   $("network-field").hidden = type !== "bitcoin";
+  const fortNetField = $("fortitude-network-field");
+  if (fortNetField) fortNetField.hidden = type !== "fortitude";
   $("key-passphrase").hidden = type !== "ssh";
   document.querySelector('label[for="key-passphrase"]').hidden = type !== "ssh";
   $("passphrase-note").hidden = type !== "ssh";
@@ -698,7 +723,7 @@ $("identity-form").onsubmit = event => {
     if (mode === "generate" && type !== "ssh" && vault.delegates.length) {
       throw new Error("Use a shared-key ceremony to include your delegated owners");
     }
-    const isKey = ["ssh", "ethereum", "bitcoin"].includes(type);
+    const isKey = ["ssh", "ethereum", "bitcoin", "fortitude"].includes(type);
     let key = $("private-key").value;
     if (!isKey) {
       const fields = {};
@@ -709,7 +734,7 @@ $("identity-form").onsubmit = event => {
       action: isKey ? mode : "import",
       name,
       type,
-      network: type === "bitcoin" ? $("identity-network").value : "",
+      network: type === "bitcoin" ? $("identity-network").value : type === "fortitude" ? ($("fortitude-network")?.value || "mainnet") : "",
       key,
       password: $("key-passphrase").value,
     });
@@ -776,7 +801,7 @@ $("backup-form").onsubmit = event => {
       for (const identity of decoded.identities) {
         const duplicate = vault.identities.some(i =>
           i.id === identity.id ||
-          (["ssh", "ethereum", "bitcoin"].includes(identity.type) && i.type === identity.type && i.network === identity.network && i.publicKey === identity.publicKey)
+          (["ssh", "ethereum", "bitcoin", "fortitude"].includes(identity.type) && i.type === identity.type && i.network === identity.network && i.publicKey === identity.publicKey)
         );
         let name = identity.name;
         let count = 1;
@@ -1056,12 +1081,23 @@ async function reviewRequest(request) {
     const checked = await work({action: "validate", data: JSON.stringify(record)});
     if (checked.name !== spec.identity || checked.type !== spec.identityType) throw new Error("Imported identity does not match the request");
     selectedRequest.imported = checked;
-    content.append(node("h2", "Import credentials"));
-    addFields(content, [
+    content.append(node("h2", checked.type === "fortitude" ? "Import Fortitude shielded wallet" : "Import credentials"));
+    const importFields = [
       {label: "Identity", value: checked.name},
       {label: "Type", value: checked.type},
-      {label: "Account", value: checked.address},
-    ]);
+    ];
+    if (checked.type === "fortitude") {
+      const recv = checked.publicKey || "";
+      importFields.push(
+        {label: "Network", value: checked.network || "mainnet"},
+        {label: "Display ID", value: checked.address || ""},
+        {label: "Address SHA3-256", value: checked.addressHash || ""},
+        {label: "Receiving address", value: recv.length > 44 ? recv.slice(0, 26) + "…" + recv.slice(-12) : recv},
+      );
+    } else {
+      importFields.push({label: "Account", value: checked.address});
+    }
+    addFields(content, importFields);
     content.append(node("p", "Only encrypted data will be saved. Your existing local credentials will remain in place.", "fine-print"));
   } else if (spec.kind === "credentials" || spec.kind === "api" || spec.kind === "autofill") {
     const invocation = JSON.parse(new TextDecoder().decode(unb64(spec.payload)));
@@ -1156,13 +1192,24 @@ async function reviewRequest(request) {
     content.append(node("h2", review.title));
     addFields(content, review.fields);
     for (const warning of review.warnings) content.append(node("p", warning, "warning"));
+  } else if (spec.kind === "fortitude-verify") {
+    const identity = vault.identities.find(i => i.name === spec.identity && i.type === "fortitude");
+    const review = await work({action: "review-fortitude-verify", data: new TextDecoder().decode(unb64(spec.payload)), name: spec.identity, publicKey: identity?.publicKey || ""});
+    content.append(node("h2", review.title));
+    addFields(content, review.fields);
+    for (const warning of review.warnings) content.append(node("p", warning, "warning"));
   } else {
     content.append(node("h2", spec.kind === "create" ? "Create a new identity" : spec.renewOf ? "Renew access" : "Allow access"));
-    addFields(content, [
+    const fields = [
       {label: "Identity", value: spec.identity},
       {label: "Type", value: spec.identityType},
-      {label: "Duration", value: formatDuration(spec.duration)},
-    ]);
+    ];
+    if (spec.identityType === "fortitude" && spec.network) fields.push({label: "Network", value: spec.network});
+    fields.push({label: "Duration", value: formatDuration(spec.duration)});
+    addFields(content, fields);
+    if (spec.kind === "create" && spec.identityType === "fortitude") {
+      content.append(node("p", "A fresh post-quantum shielded Fortitude wallet (Rescue-Prime spend key, ML-KEM-768 viewing key, and ML-DSA-65 identity key) will be generated in this browser. Only encrypted data is saved.", "fine-print"));
+    }
   }
 
   $("approve-request").disabled = false;
@@ -1207,7 +1254,7 @@ async function reviewRequest(request) {
       $("approve-request").disabled = true;
       const help = node("div", undefined, "warning review-problem");
       help.append(node("p", problem));
-      if (missingSingle && ["ssh", "ethereum", "bitcoin"].includes(spec.identityType)) {
+      if (missingSingle && ["ssh", "ethereum", "bitcoin", "fortitude"].includes(spec.identityType)) {
         const button = node("button", "Import existing key", "button outline small pill");
         button.onclick = () => {
           $("review-dialog").close();
@@ -1375,6 +1422,9 @@ $("approve-request").onclick = () => action($("approve-request"), async () => {
     }
     if (spec.kind === "hyperliquid") {
       await work({action: "review-hyperliquid", data: new TextDecoder().decode(unb64(spec.payload)), network: spec.network, publicKey: identity.publicKey});
+    }
+    if (spec.kind === "fortitude-verify") {
+      await work({action: "review-fortitude-verify", data: new TextDecoder().decode(unb64(spec.payload)), name: spec.identity, publicKey: identity.publicKey});
     }
     const agent = vault.devices.find(d => d.id === spec.agentId);
     if (!agent || (spec.managed && agent.role !== "agent") || !request.receiver) throw new Error("The signing device is not ready or is not pinned");

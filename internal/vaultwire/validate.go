@@ -1,6 +1,8 @@
 package vaultwire
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -56,6 +58,23 @@ func ValidateRequest(q Request) error {
 		valid = q.IdentityType == "ethereum" && q.Managed && (q.Network == "mainnet" || q.Network == "testnet") && q.Duration == 60
 	case "ethereum", "bitcoin", "fortitude":
 		valid = q.IdentityType == q.Kind && q.Managed
+	case "fortitude-verify":
+		if q.IdentityType == "fortitude" && q.Managed && q.Duration == 60 {
+			var ch struct {
+				ChallengeHex      string `json:"challengeHex"`
+				CiphertextB64     string `json:"ciphertextB64"`
+				ExpectedAddress   string `json:"expectedAddress"`
+				ExpectedDisplayID string `json:"expectedDisplayId"`
+			}
+			if json.Unmarshal(q.Payload, &ch) == nil {
+				chalBytes, err1 := hex.DecodeString(strings.TrimSpace(ch.ChallengeHex))
+				ctBytes, err2 := base64.StdEncoding.DecodeString(strings.TrimSpace(ch.CiphertextB64))
+				valid = err1 == nil && len(chalBytes) == 32 &&
+					err2 == nil && len(ctBytes) == 1088 &&
+					strings.HasPrefix(ch.ExpectedAddress, "forts1:") && len(ch.ExpectedAddress) == 1629 &&
+					strings.HasPrefix(ch.ExpectedDisplayID, "fort1")
+			}
+		}
 	case "create":
 		valid = crypto
 	case "import":

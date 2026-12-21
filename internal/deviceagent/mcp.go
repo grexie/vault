@@ -238,12 +238,13 @@ func (a *Agent) callMCPTool(ctx context.Context, grant vaultwire.MCPGrant, name 
 			return nil, err
 		}
 		type publicRow struct {
-			ID        string `json:"id"`
-			Name      string `json:"name"`
-			Type      string `json:"type"`
-			Network   string `json:"network,omitempty"`
-			Address   string `json:"address,omitempty"`
-			PublicKey string `json:"publicKey,omitempty"`
+			ID          string `json:"id"`
+			Name        string `json:"name"`
+			Type        string `json:"type"`
+			Network     string `json:"network,omitempty"`
+			Address     string `json:"address,omitempty"`
+			AddressHash string `json:"addressHash,omitempty"`
+			PublicKey   string `json:"publicKey,omitempty"`
 		}
 		out := make([]publicRow, 0, len(records))
 		for _, r := range records {
@@ -254,12 +255,13 @@ func (a *Agent) callMCPTool(ctx context.Context, grant vaultwire.MCPGrant, name 
 				continue
 			}
 			out = append(out, publicRow{
-				ID:        r.ID,
-				Name:      r.Name,
-				Type:      r.Type,
-				Network:   r.Network,
-				Address:   r.Address,
-				PublicKey: r.PublicKey,
+				ID:          r.ID,
+				Name:        r.Name,
+				Type:        r.Type,
+				Network:     r.Network,
+				Address:     r.Address,
+				AddressHash: r.AddressHash,
+				PublicKey:   r.PublicKey,
 			})
 		}
 		return map[string]any{
@@ -932,7 +934,7 @@ func mcpToolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"type": map[string]any{"type": "string", "description": "Optional identity type filter (ssh, aws, github, cloudflare, docker, ethereum, bitcoin, login, credentials)."},
+					"type": map[string]any{"type": "string", "description": "Optional identity type filter (ssh, aws, github, cloudflare, docker, ethereum, bitcoin, fortitude, login, credentials)."},
 					"name": map[string]any{"type": "string", "description": "Optional exact identity name filter."},
 				},
 			},
