@@ -167,14 +167,25 @@ func Import(name, kind, network string, raw, password []byte) (Record, error) {
 		if e := ValidateFortitudeNetwork(network); e != nil {
 			return r, e
 		}
-		pub, e := ParseFortitudeSecret(raw)
-		if e != nil {
-			return r, e
+		if IsFortitudeLegacyImportInput(raw) {
+			leg, e := ParseFortitudeLegacySecret(raw)
+			if e != nil {
+				return r, e
+			}
+			r.Secret = leg.Canonical
+			r.PublicKey = leg.PublicKeyHex
+			r.Address = leg.DisplayID
+			r.AddressHash = ""
+		} else {
+			pub, e := ParseFortitudeSecret(raw)
+			if e != nil {
+				return r, e
+			}
+			r.Secret = pub.Canonical
+			r.PublicKey = pub.ReceivingAddress
+			r.Address = pub.DisplayID
+			r.AddressHash = pub.AddressHash
 		}
-		r.Secret = pub.Canonical
-		r.PublicKey = pub.ReceivingAddress
-		r.Address = pub.DisplayID
-		r.AddressHash = pub.AddressHash
 	default:
 		return r, errors.New("identity type must be ssh, ethereum, bitcoin or fortitude")
 	}
@@ -203,15 +214,40 @@ func Validate(r Record) error {
 		}
 		return nil
 	}
+	if r.Type == "fortitude" {
+		if e := ValidateFortitudeNetwork(r.Network); e != nil {
+			return e
+		}
+		if strings.HasPrefix(r.PublicKey, fortShieldedPrefix) {
+			pub, e := ParseFortitudeSecret(r.Secret)
+			if e != nil {
+				return e
+			}
+			defer clear(pub.Canonical)
+			if pub.ReceivingAddress != r.PublicKey || pub.DisplayID != r.Address || pub.AddressHash != r.AddressHash || r.AddressHash == "" || !strings.HasPrefix(r.Address, fortAddressHRP+"1") {
+				return errors.New("backup public identity does not match its private key")
+			}
+			return nil
+		}
+		if IsFortitudeLegacyPublicKey(r.PublicKey) {
+			leg, e := ParseFortitudeLegacySecret(r.Secret)
+			if e != nil {
+				return e
+			}
+			defer clear(leg.Canonical)
+			if leg.PublicKeyHex != r.PublicKey || leg.DisplayID != r.Address || r.AddressHash != "" || !strings.HasPrefix(r.Address, fortAddressHRP+"1") {
+				return errors.New("backup public identity does not match its private key")
+			}
+			return nil
+		}
+		return errors.New("invalid fortitude public identity metadata")
+	}
 	v, e := Import(r.Name, r.Type, r.Network, r.Secret, nil)
 	if e != nil {
 		return e
 	}
 	if v.PublicKey != r.PublicKey || v.Address != r.Address || v.AddressHash != r.AddressHash {
 		return errors.New("backup public identity does not match its private key")
-	}
-	if r.Type == "fortitude" && (r.AddressHash == "" || !strings.HasPrefix(r.PublicKey, fortShieldedPrefix) || !strings.HasPrefix(r.Address, fortAddressHRP+"1")) {
-		return errors.New("invalid fortitude public identity metadata")
 	}
 	return nil
 }

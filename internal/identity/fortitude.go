@@ -30,8 +30,13 @@ const (
 	fortViewingCTSize       = 1088
 	fortShieldedPayloadSize = fortSpendPKSize + fortViewingEKSize // 1216 bytes
 	fortShieldedAddrLen     = 7 + 1622                            // "forts1:" + base64url_nopad(1216) = 1629 chars
+	fortLegacyPubKeyHexLen  = mldsa65.PublicKeySize * 2           // 1952 * 2 = 3904 hex chars
 	fortMaxImportBytes      = 65536
 	fortWalletVersion       = 1
+
+	FortitudeKindShielded      = "shielded"
+	FortitudeKindLegacySigning = "legacy-signing"
+	FortitudeRecoveryFormat    = "fortitude-vault-recovery-v1"
 )
 
 // FortitudeWalletSecret stores a Fortitude (FORT) post-quantum shielded wallet inside Vault's
@@ -84,6 +89,85 @@ type FortitudeCustodyProof struct {
 	KemProof          string `json:"kemProof"`
 	IdentityPublicKey string `json:"identityPublicKey,omitempty"`
 	IdentitySignature string `json:"identitySignature,omitempty"`
+}
+
+// FortitudeLegacySecret preserves a legacy signing-only Fortitude wallet (created prior to
+// canonical shielded forts1: support): ML-DSA-65 signing seed plus any auxiliary viewing/spend
+// seeds originally recorded in the pre-upgrade secret blob.
+type FortitudeLegacySecret struct {
+	Version     int    `json:"version,omitempty"`
+	Alg         string `json:"alg"`
+	Seed        string `json:"seed"`
+	ViewingSeed string `json:"viewingSeed,omitempty"`
+	SpendKey    string `json:"spendKey,omitempty"`
+}
+
+// FortitudeLegacyPublicIdentity exposes derived non-secret metadata for a legacy signing-only record.
+type FortitudeLegacyPublicIdentity struct {
+	DisplayID    string // Bech32m fort1... over SHA3-256("fort:addr:v1:" || mldsa65_pk)
+	PublicKeyHex string // 3,904-char lowercase hex ML-DSA-65 public key
+	Canonical    []byte // canonical legacy Vault JSON secret (preserves all stored secret fields)
+}
+
+// FortitudeRustKemKeypair matches Rust fort-crypto KemKeypair serde JSON.
+type FortitudeRustKemKeypair struct {
+	Seed             []int `json:"seed"`
+	EncapsulationKey []int `json:"encapsulation_key"`
+}
+
+// FortitudeRustPqKeypair matches Rust fort-crypto PqKeypair serde JSON.
+type FortitudeRustPqKeypair struct {
+	Alg    string `json:"alg"`
+	Seed   []int  `json:"seed"`
+	Pubkey []int  `json:"pubkey"`
+}
+
+// FortitudeRustShieldedWallet matches Rust fort-crypto ShieldedWallet serde JSON.
+type FortitudeRustShieldedWallet struct {
+	SpendKey         []int                   `json:"spend_key"`
+	ViewingKey       FortitudeRustKemKeypair `json:"viewing_key"`
+	IdentityKey      *FortitudeRustPqKeypair `json:"identity_key,omitempty"`
+	DisplayID        string                  `json:"display_id,omitempty"`
+	ReceivingAddress string                  `json:"receiving_address,omitempty"`
+}
+
+// FortitudeRecoveryExport is a portable, self-contained offline recovery document for either
+// a canonical shielded Fortitude wallet or a legacy signing-only ML-DSA-65 Fortitude record.
+// Generated strictly locally on the owner's device; never transmitted to or stored by the server.
+type FortitudeRecoveryExport struct {
+	Format                   string                       `json:"format"`
+	Version                  int                          `json:"version"`
+	WalletKind               string                       `json:"walletKind"`
+	Warning                  string                       `json:"warning,omitempty"`
+	Name                     string                       `json:"name"`
+	Network                  string                       `json:"network,omitempty"`
+	DisplayID                string                       `json:"display_id"`
+	ReceivingAddress         string                       `json:"receiving_address,omitempty"`
+	AddressHash              string                       `json:"address_hash,omitempty"`
+	SpendPK                  string                       `json:"spend_pk,omitempty"`
+	ViewingEK                string                       `json:"viewing_ek,omitempty"`
+	PublicKeyHex             string                       `json:"public_key_hex,omitempty"`
+	VaultSecret              json.RawMessage              `json:"vaultSecret"`
+	FortCryptoShieldedWallet *FortitudeRustShieldedWallet `json:"fortCryptoShieldedWallet,omitempty"`
+	FortCryptoKeypair        *FortitudeRustPqKeypair      `json:"fortCryptoKeypair,omitempty"`
+}
+
+// IsFortitudeLegacyPublicKey returns true iff pk is a canonical 3,904-char lowercase hex
+// ML-DSA-65 public key (as stored by pre-shielded Vault Fortitude records).
+func IsFortitudeLegacyPublicKey(pk string) bool {
+	if len(pk) != fortLegacyPubKeyHexLen || pk != strings.ToLower(pk) {
+		return false
+	}
+	raw, err := hex.DecodeString(pk)
+	if err != nil || len(raw) != mldsa65.PublicKeySize {
+		return false
+	}
+	var pub mldsa65.PublicKey
+	if err := pub.UnmarshalBinary(raw); err != nil {
+		return false
+	}
+	marshaled, err := pub.MarshalBinary()
+	return err == nil && bytes.Equal(marshaled, raw)
 }
 
 func isAllZero(b []byte) bool {
@@ -265,91 +349,193 @@ func ParseFortitudeSecret(raw []byte) (FortitudePublicIdentity, error) {
 	var expectedDisplayID string
 	var expectedReceivingAddr string
 
-	// Inspect top-level keys to distinguish Vault JSON vs Rust ShieldedWallet JSON strictly.
+	// Inspect top-level keys to distinguish Vault JSON, Rust ShieldedWallet JSON, and recovery export JSON strictly.
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &top); err != nil {
 		return FortitudePublicIdentity{}, errors.New("invalid fortitude wallet JSON")
 	}
 
-	_, hasVaultSpend := top["spendKey"]
-	_, hasVaultView := top["viewingSeed"]
-	_, hasRustSpend := top["spend_key"]
-	_, hasRustView := top["viewing_key"]
+	var expectedAddressHash string
+	var expectedSpendPK string
 
-	switch {
-	case hasVaultSpend || hasVaultView:
+	if formatRaw, hasFormat := top["format"]; hasFormat {
+		var formatStr string
+		if err := json.Unmarshal(formatRaw, &formatStr); err != nil || formatStr != FortitudeRecoveryFormat {
+			return FortitudePublicIdentity{}, errors.New("unsupported fortitude recovery file format")
+		}
+		var rec FortitudeRecoveryExport
 		dec := json.NewDecoder(bytes.NewReader(trimmed))
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&sec); err != nil {
-			return FortitudePublicIdentity{}, errors.New("invalid fortitude Vault wallet JSON schema")
+		if err := dec.Decode(&rec); err != nil {
+			return FortitudePublicIdentity{}, errors.New("invalid fortitude recovery file JSON schema")
 		}
 		if err := dec.Decode(&struct{}{}); err != io.EOF {
-			return FortitudePublicIdentity{}, errors.New("invalid fortitude Vault wallet JSON schema")
+			return FortitudePublicIdentity{}, errors.New("invalid fortitude recovery file JSON schema")
 		}
-	case hasRustSpend || hasRustView:
-		var rustWallet struct {
-			SpendKey   []int `json:"spend_key"`
-			ViewingKey *struct {
-				Seed             []int `json:"seed"`
-				EncapsulationKey []int `json:"encapsulation_key"`
-			} `json:"viewing_key"`
-			IdentityKey *struct {
-				Alg       string `json:"alg"`
-				Seed      []int  `json:"seed"`
-				PublicKey []int  `json:"pubkey"`
-			} `json:"identity_key"`
-			DisplayID        string `json:"display_id"`
-			ReceivingAddress string `json:"receiving_address"`
+		if rec.Version != fortWalletVersion || rec.WalletKind != FortitudeKindShielded {
+			return FortitudePublicIdentity{}, errors.New("fortitude recovery file is not a canonical shielded wallet")
 		}
-		if err := json.Unmarshal(trimmed, &rustWallet); err != nil {
-			return FortitudePublicIdentity{}, errors.New("invalid fortitude ShieldedWallet JSON schema")
+		if rec.PublicKeyHex != "" || rec.FortCryptoKeypair != nil {
+			return FortitudePublicIdentity{}, errors.New("fortitude shielded recovery file contains unexpected legacy fields")
 		}
-		spendBytes, err := intsToBytes(rustWallet.SpendKey, 32, "spend_key")
-		if err != nil {
-			return FortitudePublicIdentity{}, err
+		if len(rec.VaultSecret) == 0 {
+			return FortitudePublicIdentity{}, errors.New("fortitude recovery file missing vaultSecret")
 		}
-		defer clear(spendBytes)
-		if rustWallet.ViewingKey == nil {
-			return FortitudePublicIdentity{}, errors.New("fortitude ShieldedWallet JSON missing viewing_key")
+		vdec := json.NewDecoder(bytes.NewReader(rec.VaultSecret))
+		vdec.DisallowUnknownFields()
+		if err := vdec.Decode(&sec); err != nil {
+			return FortitudePublicIdentity{}, errors.New("invalid fortitude vaultSecret in recovery file")
 		}
-		viewBytes, err := intsToBytes(rustWallet.ViewingKey.Seed, mlkem.SeedSize, "viewing_key.seed")
-		if err != nil {
-			return FortitudePublicIdentity{}, err
+		if err := vdec.Decode(&struct{}{}); err != io.EOF {
+			return FortitudePublicIdentity{}, errors.New("invalid fortitude vaultSecret in recovery file")
 		}
-		defer clear(viewBytes)
-		if len(rustWallet.ViewingKey.EncapsulationKey) > 0 {
-			expectedViewingEK, err = intsToBytes(rustWallet.ViewingKey.EncapsulationKey, fortViewingEKSize, "viewing_key.encapsulation_key")
+		if rec.FortCryptoShieldedWallet != nil {
+			rw := rec.FortCryptoShieldedWallet
+			spendBytes, err := intsToBytes(rw.SpendKey, 32, "spend_key")
 			if err != nil {
 				return FortitudePublicIdentity{}, err
 			}
-		}
-		sec = FortitudeWalletSecret{
-			Version:     fortWalletVersion,
-			Alg:         "ml-dsa-65",
-			SpendKey:    hex.EncodeToString(spendBytes),
-			ViewingSeed: hex.EncodeToString(viewBytes),
-		}
-		if rustWallet.IdentityKey != nil && len(rustWallet.IdentityKey.Seed) > 0 {
-			if rustWallet.IdentityKey.Alg != "" && rustWallet.IdentityKey.Alg != "MlDsa65" && rustWallet.IdentityKey.Alg != "ml-dsa-65" {
-				return FortitudePublicIdentity{}, errors.New("unsupported fortitude identity_key algorithm (expected MlDsa65)")
-			}
-			idBytes, err := intsToBytes(rustWallet.IdentityKey.Seed, mldsa65.SeedSize, "identity_key.seed")
+			defer clear(spendBytes)
+			viewBytes, err := intsToBytes(rw.ViewingKey.Seed, mlkem.SeedSize, "viewing_key.seed")
 			if err != nil {
 				return FortitudePublicIdentity{}, err
 			}
-			defer clear(idBytes)
-			sec.Seed = hex.EncodeToString(idBytes)
-			if len(rustWallet.IdentityKey.PublicKey) > 0 {
-				expectedIdentityPK, err = intsToBytes(rustWallet.IdentityKey.PublicKey, mldsa65.PublicKeySize, "identity_key.public_key")
+			defer clear(viewBytes)
+			if len(rw.ViewingKey.EncapsulationKey) > 0 {
+				expectedViewingEK, err = intsToBytes(rw.ViewingKey.EncapsulationKey, fortViewingEKSize, "viewing_key.encapsulation_key")
 				if err != nil {
 					return FortitudePublicIdentity{}, err
 				}
 			}
+			if !strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(sec.SpendKey), "0x"), hex.EncodeToString(spendBytes)) {
+				return FortitudePublicIdentity{}, errors.New("fortitude recovery file spend key mismatch")
+			}
+			if !strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(sec.ViewingSeed), "0x"), hex.EncodeToString(viewBytes)) {
+				return FortitudePublicIdentity{}, errors.New("fortitude recovery file viewing key mismatch")
+			}
+			if rw.IdentityKey != nil {
+				if rw.IdentityKey.Alg != "" && rw.IdentityKey.Alg != "MlDsa65" && rw.IdentityKey.Alg != "ml-dsa-65" {
+					return FortitudePublicIdentity{}, errors.New("unsupported fortitude identity_key algorithm (expected MlDsa65)")
+				}
+				idBytes, err := intsToBytes(rw.IdentityKey.Seed, mldsa65.SeedSize, "identity_key.seed")
+				if err != nil {
+					return FortitudePublicIdentity{}, err
+				}
+				defer clear(idBytes)
+				if !strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(sec.Seed), "0x"), hex.EncodeToString(idBytes)) {
+					return FortitudePublicIdentity{}, errors.New("fortitude recovery file identity key mismatch")
+				}
+				if len(rw.IdentityKey.Pubkey) > 0 {
+					expectedIdentityPK, err = intsToBytes(rw.IdentityKey.Pubkey, mldsa65.PublicKeySize, "identity_key.pubkey")
+					if err != nil {
+						return FortitudePublicIdentity{}, err
+					}
+				}
+			} else if strings.TrimSpace(sec.Seed) != "" {
+				return FortitudePublicIdentity{}, errors.New("fortitude recovery file missing identity_key")
+			}
+			if rw.DisplayID != "" && rec.DisplayID != "" && rw.DisplayID != rec.DisplayID {
+				return FortitudePublicIdentity{}, errors.New("fortitude recovery file display_id mismatch")
+			}
+			if rw.ReceivingAddress != "" && rec.ReceivingAddress != "" && rw.ReceivingAddress != rec.ReceivingAddress {
+				return FortitudePublicIdentity{}, errors.New("fortitude recovery file receiving_address mismatch")
+			}
 		}
-		expectedDisplayID = strings.TrimSpace(rustWallet.DisplayID)
-		expectedReceivingAddr = strings.TrimSpace(rustWallet.ReceivingAddress)
-	default:
-		return FortitudePublicIdentity{}, errors.New("fortitude wallet JSON missing spendKey and viewingSeed")
+		expectedDisplayID = strings.TrimSpace(rec.DisplayID)
+		expectedReceivingAddr = strings.TrimSpace(rec.ReceivingAddress)
+		expectedAddressHash = strings.TrimSpace(rec.AddressHash)
+		expectedSpendPK = strings.TrimSpace(rec.SpendPK)
+		if strings.TrimSpace(rec.ViewingEK) != "" {
+			vek, err := decodeExactHexRedacted(rec.ViewingEK, fortViewingEKSize, "viewing_ek")
+			if err != nil {
+				return FortitudePublicIdentity{}, err
+			}
+			if len(expectedViewingEK) > 0 && subtle.ConstantTimeCompare(vek, expectedViewingEK) != 1 {
+				return FortitudePublicIdentity{}, errors.New("fortitude recovery file viewing_ek mismatch")
+			}
+			expectedViewingEK = vek
+		}
+	} else {
+		_, hasVaultSpend := top["spendKey"]
+		_, hasVaultView := top["viewingSeed"]
+		_, hasRustSpend := top["spend_key"]
+		_, hasRustView := top["viewing_key"]
+
+		switch {
+		case hasVaultSpend || hasVaultView:
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&sec); err != nil {
+				return FortitudePublicIdentity{}, errors.New("invalid fortitude Vault wallet JSON schema")
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				return FortitudePublicIdentity{}, errors.New("invalid fortitude Vault wallet JSON schema")
+			}
+		case hasRustSpend || hasRustView:
+			var rustWallet struct {
+				SpendKey   []int `json:"spend_key"`
+				ViewingKey *struct {
+					Seed             []int `json:"seed"`
+					EncapsulationKey []int `json:"encapsulation_key"`
+				} `json:"viewing_key"`
+				IdentityKey *struct {
+					Alg       string `json:"alg"`
+					Seed      []int  `json:"seed"`
+					PublicKey []int  `json:"pubkey"`
+				} `json:"identity_key"`
+				DisplayID        string `json:"display_id"`
+				ReceivingAddress string `json:"receiving_address"`
+			}
+			if err := json.Unmarshal(trimmed, &rustWallet); err != nil {
+				return FortitudePublicIdentity{}, errors.New("invalid fortitude ShieldedWallet JSON schema")
+			}
+			spendBytes, err := intsToBytes(rustWallet.SpendKey, 32, "spend_key")
+			if err != nil {
+				return FortitudePublicIdentity{}, err
+			}
+			defer clear(spendBytes)
+			if rustWallet.ViewingKey == nil {
+				return FortitudePublicIdentity{}, errors.New("fortitude ShieldedWallet JSON missing viewing_key")
+			}
+			viewBytes, err := intsToBytes(rustWallet.ViewingKey.Seed, mlkem.SeedSize, "viewing_key.seed")
+			if err != nil {
+				return FortitudePublicIdentity{}, err
+			}
+			defer clear(viewBytes)
+			if len(rustWallet.ViewingKey.EncapsulationKey) > 0 {
+				expectedViewingEK, err = intsToBytes(rustWallet.ViewingKey.EncapsulationKey, fortViewingEKSize, "viewing_key.encapsulation_key")
+				if err != nil {
+					return FortitudePublicIdentity{}, err
+				}
+			}
+			sec = FortitudeWalletSecret{
+				Version:     fortWalletVersion,
+				Alg:         "ml-dsa-65",
+				SpendKey:    hex.EncodeToString(spendBytes),
+				ViewingSeed: hex.EncodeToString(viewBytes),
+			}
+			if rustWallet.IdentityKey != nil && len(rustWallet.IdentityKey.Seed) > 0 {
+				if rustWallet.IdentityKey.Alg != "" && rustWallet.IdentityKey.Alg != "MlDsa65" && rustWallet.IdentityKey.Alg != "ml-dsa-65" {
+					return FortitudePublicIdentity{}, errors.New("unsupported fortitude identity_key algorithm (expected MlDsa65)")
+				}
+				idBytes, err := intsToBytes(rustWallet.IdentityKey.Seed, mldsa65.SeedSize, "identity_key.seed")
+				if err != nil {
+					return FortitudePublicIdentity{}, err
+				}
+				defer clear(idBytes)
+				sec.Seed = hex.EncodeToString(idBytes)
+				if len(rustWallet.IdentityKey.PublicKey) > 0 {
+					expectedIdentityPK, err = intsToBytes(rustWallet.IdentityKey.PublicKey, mldsa65.PublicKeySize, "identity_key.public_key")
+					if err != nil {
+						return FortitudePublicIdentity{}, err
+					}
+				}
+			}
+			expectedDisplayID = strings.TrimSpace(rustWallet.DisplayID)
+			expectedReceivingAddr = strings.TrimSpace(rustWallet.ReceivingAddress)
+		default:
+			return FortitudePublicIdentity{}, errors.New("fortitude wallet JSON missing spendKey and viewingSeed")
+		}
 	}
 
 	if sec.Version == 0 {
@@ -418,6 +604,12 @@ func ParseFortitudeSecret(raw []byte) (FortitudePublicIdentity, error) {
 	if expectedDisplayID != "" && expectedDisplayID != displayID {
 		return FortitudePublicIdentity{}, errors.New("fortitude display_id does not match derived keys")
 	}
+	if expectedAddressHash != "" && expectedAddressHash != addrHash {
+		return FortitudePublicIdentity{}, errors.New("fortitude address_hash does not match derived keys")
+	}
+	if expectedSpendPK != "" && !strings.EqualFold(expectedSpendPK, hex.EncodeToString(spendPK[:])) {
+		return FortitudePublicIdentity{}, errors.New("fortitude spend_pk does not match derived keys")
+	}
 
 	sec.SpendKey = hex.EncodeToString(spendArr[:])
 	sec.ViewingSeed = hex.EncodeToString(viewBytes)
@@ -467,6 +659,386 @@ func ParseFortitudeSecret(raw []byte) (FortitudePublicIdentity, error) {
 	}
 	out.Canonical = canonical
 	return out, nil
+}
+
+func bytesToInts(b []byte) []int {
+	out := make([]int, len(b))
+	for i, v := range b {
+		out[i] = int(v)
+	}
+	return out
+}
+
+// IsFortitudeLegacyImportInput reports whether raw JSON explicitly represents a legacy
+// signing-only Fortitude key (recovery file with walletKind="legacy-signing", Rust PqKeypair
+// JSON without spend/viewing keys, or legacy Vault ML-DSA-65 seed-only JSON).
+func IsFortitudeLegacyImportInput(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > fortMaxImportBytes || trimmed[0] != '{' {
+		return false
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &top) != nil {
+		return false
+	}
+	if formatRaw, ok := top["format"]; ok {
+		var formatStr string
+		if json.Unmarshal(formatRaw, &formatStr) == nil && formatStr == FortitudeRecoveryFormat {
+			var kindStr string
+			if kRaw, hasK := top["walletKind"]; hasK && json.Unmarshal(kRaw, &kindStr) == nil {
+				return kindStr == FortitudeKindLegacySigning
+			}
+		}
+		return false
+	}
+	_, hasSpendKey := top["spendKey"]
+	_, hasViewSeed := top["viewingSeed"]
+	_, hasRustSpend := top["spend_key"]
+	_, hasRustView := top["viewing_key"]
+	if hasSpendKey || hasViewSeed || hasRustSpend || hasRustView {
+		return false
+	}
+	_, hasSeed := top["seed"]
+	return hasSeed
+}
+
+// ParseFortitudeLegacySecret validates and derives public ML-DSA-65 metadata from a legacy
+// signing-only Fortitude record (prior to canonical shielded forts1: support). Preserves any
+// auxiliary viewingSeed/spendKey fields originally stored alongside the signing seed.
+func ParseFortitudeLegacySecret(raw []byte) (FortitudeLegacyPublicIdentity, error) {
+	if len(raw) > fortMaxImportBytes {
+		return FortitudeLegacyPublicIdentity{}, errors.New("fortitude wallet input exceeds maximum size")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return FortitudeLegacyPublicIdentity{}, errors.New("invalid legacy fortitude key JSON")
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil {
+		return FortitudeLegacyPublicIdentity{}, errors.New("invalid legacy fortitude key JSON")
+	}
+
+	var sec FortitudeLegacySecret
+	var expectedPK []byte
+	var expectedDisplayID string
+
+	if formatRaw, hasFormat := top["format"]; hasFormat {
+		var formatStr string
+		if err := json.Unmarshal(formatRaw, &formatStr); err != nil || formatStr != FortitudeRecoveryFormat {
+			return FortitudeLegacyPublicIdentity{}, errors.New("unsupported fortitude recovery file format")
+		}
+		var rec FortitudeRecoveryExport
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&rec); err != nil {
+			return FortitudeLegacyPublicIdentity{}, errors.New("invalid legacy fortitude recovery file schema")
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return FortitudeLegacyPublicIdentity{}, errors.New("invalid legacy fortitude recovery file schema")
+		}
+		if rec.Version != fortWalletVersion || rec.WalletKind != FortitudeKindLegacySigning {
+			return FortitudeLegacyPublicIdentity{}, errors.New("fortitude recovery file is not a legacy signing-only key")
+		}
+		if rec.ReceivingAddress != "" || rec.AddressHash != "" || rec.SpendPK != "" || rec.ViewingEK != "" || rec.FortCryptoShieldedWallet != nil {
+			return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude recovery file contains unexpected shielded fields")
+		}
+		if len(rec.VaultSecret) == 0 {
+			return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude recovery file missing vaultSecret")
+		}
+		vdec := json.NewDecoder(bytes.NewReader(rec.VaultSecret))
+		vdec.DisallowUnknownFields()
+		if err := vdec.Decode(&sec); err != nil {
+			return FortitudeLegacyPublicIdentity{}, errors.New("invalid legacy fortitude vaultSecret in recovery file")
+		}
+		if err := vdec.Decode(&struct{}{}); err != io.EOF {
+			return FortitudeLegacyPublicIdentity{}, errors.New("invalid legacy fortitude vaultSecret in recovery file")
+		}
+		if rec.FortCryptoKeypair != nil {
+			kp := rec.FortCryptoKeypair
+			if kp.Alg != "" && kp.Alg != "MlDsa65" && kp.Alg != "ml-dsa-65" {
+				return FortitudeLegacyPublicIdentity{}, errors.New("unsupported legacy fortitude algorithm (expected MlDsa65)")
+			}
+			kpSeed, err := intsToBytes(kp.Seed, mldsa65.SeedSize, "fortCryptoKeypair.seed")
+			if err != nil {
+				return FortitudeLegacyPublicIdentity{}, err
+			}
+			defer clear(kpSeed)
+			if !strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(sec.Seed), "0x"), hex.EncodeToString(kpSeed)) {
+				return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude recovery file seed mismatch")
+			}
+			if len(kp.Pubkey) > 0 {
+				expectedPK, err = intsToBytes(kp.Pubkey, mldsa65.PublicKeySize, "fortCryptoKeypair.pubkey")
+				if err != nil {
+					return FortitudeLegacyPublicIdentity{}, err
+				}
+			}
+		}
+		expectedDisplayID = strings.TrimSpace(rec.DisplayID)
+		if strings.TrimSpace(rec.PublicKeyHex) != "" {
+			pkHexBytes, err := decodeExactHexRedacted(rec.PublicKeyHex, mldsa65.PublicKeySize, "public_key_hex")
+			if err != nil {
+				return FortitudeLegacyPublicIdentity{}, err
+			}
+			if len(expectedPK) > 0 && subtle.ConstantTimeCompare(pkHexBytes, expectedPK) != 1 {
+				return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude recovery file public key mismatch")
+			}
+			expectedPK = pkHexBytes
+		}
+	} else {
+		// Distinguish Rust PqKeypair JSON (`seed` is integer array) from legacy Vault JSON (`seed` is hex string).
+		seedRaw, hasSeed := top["seed"]
+		if !hasSeed {
+			return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude key JSON missing seed")
+		}
+		seedTrim := bytes.TrimSpace(seedRaw)
+		if len(seedTrim) > 0 && seedTrim[0] == '[' {
+			var kp FortitudeRustPqKeypair
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&kp); err != nil {
+				return FortitudeLegacyPublicIdentity{}, errors.New("invalid fortitude PqKeypair JSON schema")
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				return FortitudeLegacyPublicIdentity{}, errors.New("invalid fortitude PqKeypair JSON schema")
+			}
+			if kp.Alg != "" && kp.Alg != "MlDsa65" && kp.Alg != "ml-dsa-65" {
+				return FortitudeLegacyPublicIdentity{}, errors.New("unsupported fortitude keypair algorithm (expected MlDsa65)")
+			}
+			seedBytes, err := intsToBytes(kp.Seed, mldsa65.SeedSize, "seed")
+			if err != nil {
+				return FortitudeLegacyPublicIdentity{}, err
+			}
+			defer clear(seedBytes)
+			sec = FortitudeLegacySecret{
+				Alg:  "ml-dsa-65",
+				Seed: hex.EncodeToString(seedBytes),
+			}
+			if len(kp.Pubkey) > 0 {
+				expectedPK, err = intsToBytes(kp.Pubkey, mldsa65.PublicKeySize, "pubkey")
+				if err != nil {
+					return FortitudeLegacyPublicIdentity{}, err
+				}
+			}
+		} else {
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&sec); err != nil {
+				return FortitudeLegacyPublicIdentity{}, errors.New("invalid legacy fortitude Vault JSON schema")
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				return FortitudeLegacyPublicIdentity{}, errors.New("invalid legacy fortitude Vault JSON schema")
+			}
+		}
+	}
+
+	if sec.Alg == "" {
+		sec.Alg = "ml-dsa-65"
+	}
+	if sec.Alg != "ml-dsa-65" {
+		return FortitudeLegacyPublicIdentity{}, errors.New("unsupported legacy fortitude algorithm (expected ml-dsa-65)")
+	}
+	seedBytes, err := decodeExactHexRedacted(sec.Seed, mldsa65.SeedSize, "seed")
+	if err != nil {
+		return FortitudeLegacyPublicIdentity{}, err
+	}
+	defer clear(seedBytes)
+	if isAllZero(seedBytes) {
+		return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude seed must not be all zeros")
+	}
+	var seedArr [mldsa65.SeedSize]byte
+	copy(seedArr[:], seedBytes)
+	defer clear(seedArr[:])
+	pk, _ := mldsa65.NewKeyFromSeed(&seedArr)
+	pkBytes, err := pk.MarshalBinary()
+	if err != nil || len(pkBytes) != mldsa65.PublicKeySize {
+		return FortitudeLegacyPublicIdentity{}, errors.New("failed to derive legacy fortitude ML-DSA-65 public key")
+	}
+	if len(expectedPK) > 0 && subtle.ConstantTimeCompare(pkBytes, expectedPK) != 1 {
+		return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude public key does not match seed")
+	}
+	displayID, err := FortitudeAddress(pkBytes)
+	if err != nil {
+		return FortitudeLegacyPublicIdentity{}, err
+	}
+	if expectedDisplayID != "" && expectedDisplayID != displayID {
+		return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude display_id does not match derived key")
+	}
+
+	sec.Seed = hex.EncodeToString(seedArr[:])
+	if strings.TrimSpace(sec.ViewingSeed) != "" {
+		viewBytes, err := decodeExactHexRedacted(sec.ViewingSeed, mlkem.SeedSize, "viewingSeed")
+		if err != nil {
+			return FortitudeLegacyPublicIdentity{}, err
+		}
+		defer clear(viewBytes)
+		if isAllZero(viewBytes) {
+			return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude viewingSeed must not be all zeros")
+		}
+		if _, err := mlkem.NewDecapsulationKey768(viewBytes); err != nil {
+			return FortitudeLegacyPublicIdentity{}, errors.New("invalid legacy fortitude viewingSeed")
+		}
+		sec.ViewingSeed = hex.EncodeToString(viewBytes)
+	}
+	if strings.TrimSpace(sec.SpendKey) != "" {
+		spendBytes, err := decodeExactHexRedacted(sec.SpendKey, 32, "spendKey")
+		if err != nil {
+			return FortitudeLegacyPublicIdentity{}, err
+		}
+		defer clear(spendBytes)
+		if isAllZero(spendBytes) {
+			return FortitudeLegacyPublicIdentity{}, errors.New("legacy fortitude spendKey must not be all zeros")
+		}
+		sec.SpendKey = hex.EncodeToString(spendBytes)
+	}
+
+	canonical, err := json.Marshal(sec)
+	if err != nil {
+		return FortitudeLegacyPublicIdentity{}, errors.New("failed to encode canonical legacy fortitude key")
+	}
+	return FortitudeLegacyPublicIdentity{
+		DisplayID:    displayID,
+		PublicKeyHex: hex.EncodeToString(pkBytes),
+		Canonical:    canonical,
+	}, nil
+}
+
+// BuildFortitudeRecoveryExport constructs a complete, portable, offline-recoverable JSON document
+// for either a canonical shielded Fortitude wallet or a legacy signing-only Fortitude record.
+// Must run strictly locally on the owner's device (browser WASM / offline tool).
+func BuildFortitudeRecoveryExport(r Record) ([]byte, string, error) {
+	if r.Type != "fortitude" {
+		return nil, "", errors.New("recovery export requires a fortitude identity")
+	}
+	if err := Validate(r); err != nil {
+		return nil, "", err
+	}
+
+	if strings.HasPrefix(r.PublicKey, fortShieldedPrefix) {
+		pub, err := ParseFortitudeSecret(r.Secret)
+		if err != nil {
+			return nil, "", err
+		}
+		defer clear(pub.Canonical)
+		var sec FortitudeWalletSecret
+		if err := json.Unmarshal(pub.Canonical, &sec); err != nil {
+			return nil, "", errors.New("failed to decode canonical fortitude wallet")
+		}
+		spendBytes, err := decodeExactHexRedacted(sec.SpendKey, 32, "spendKey")
+		if err != nil {
+			return nil, "", err
+		}
+		defer clear(spendBytes)
+		viewBytes, err := decodeExactHexRedacted(sec.ViewingSeed, mlkem.SeedSize, "viewingSeed")
+		if err != nil {
+			return nil, "", err
+		}
+		defer clear(viewBytes)
+		vekBytes, err := decodeExactHexRedacted(pub.ViewingEK, fortViewingEKSize, "viewingEK")
+		if err != nil {
+			return nil, "", err
+		}
+
+		rustWallet := &FortitudeRustShieldedWallet{
+			SpendKey: bytesToInts(spendBytes),
+			ViewingKey: FortitudeRustKemKeypair{
+				Seed:             bytesToInts(viewBytes),
+				EncapsulationKey: bytesToInts(vekBytes),
+			},
+			DisplayID:        pub.DisplayID,
+			ReceivingAddress: pub.ReceivingAddress,
+		}
+		if sec.Seed != "" {
+			idSeed, err := decodeExactHexRedacted(sec.Seed, mldsa65.SeedSize, "seed")
+			if err != nil {
+				return nil, "", err
+			}
+			defer clear(idSeed)
+			idPub, err := decodeExactHexRedacted(pub.IdentityPublicKey, mldsa65.PublicKeySize, "identityPublicKey")
+			if err != nil {
+				return nil, "", err
+			}
+			rustWallet.IdentityKey = &FortitudeRustPqKeypair{
+				Alg:    "MlDsa65",
+				Seed:   bytesToInts(idSeed),
+				Pubkey: bytesToInts(idPub),
+			}
+		}
+
+		vaultSecretCopy := append([]byte(nil), pub.Canonical...)
+		defer clear(vaultSecretCopy)
+		defer clear(rustWallet.SpendKey)
+		defer clear(rustWallet.ViewingKey.Seed)
+		if rustWallet.IdentityKey != nil {
+			defer clear(rustWallet.IdentityKey.Seed)
+		}
+		doc := FortitudeRecoveryExport{
+			Format:                   FortitudeRecoveryFormat,
+			Version:                  fortWalletVersion,
+			WalletKind:               FortitudeKindShielded,
+			Name:                     r.Name,
+			Network:                  r.Network,
+			DisplayID:                pub.DisplayID,
+			ReceivingAddress:         pub.ReceivingAddress,
+			AddressHash:              pub.AddressHash,
+			SpendPK:                  pub.SpendPK,
+			ViewingEK:                pub.ViewingEK,
+			VaultSecret:              json.RawMessage(vaultSecretCopy),
+			FortCryptoShieldedWallet: rustWallet,
+		}
+		out, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return nil, "", errors.New("failed to encode fortitude shielded recovery export")
+		}
+		return out, FortitudeKindShielded, nil
+	}
+
+	if IsFortitudeLegacyPublicKey(r.PublicKey) {
+		leg, err := ParseFortitudeLegacySecret(r.Secret)
+		if err != nil {
+			return nil, "", err
+		}
+		defer clear(leg.Canonical)
+		var sec FortitudeLegacySecret
+		if err := json.Unmarshal(leg.Canonical, &sec); err != nil {
+			return nil, "", errors.New("failed to decode legacy fortitude secret")
+		}
+		seedBytes, err := decodeExactHexRedacted(sec.Seed, mldsa65.SeedSize, "seed")
+		if err != nil {
+			return nil, "", err
+		}
+		defer clear(seedBytes)
+		pkBytes, err := decodeExactHexRedacted(leg.PublicKeyHex, mldsa65.PublicKeySize, "publicKey")
+		if err != nil {
+			return nil, "", err
+		}
+		vaultSecretCopy := append([]byte(nil), leg.Canonical...)
+		defer clear(vaultSecretCopy)
+		kp := &FortitudeRustPqKeypair{
+			Alg:    "MlDsa65",
+			Seed:   bytesToInts(seedBytes),
+			Pubkey: bytesToInts(pkBytes),
+		}
+		defer clear(kp.Seed)
+		doc := FortitudeRecoveryExport{
+			Format:            FortitudeRecoveryFormat,
+			Version:           fortWalletVersion,
+			WalletKind:        FortitudeKindLegacySigning,
+			Warning:           "Legacy ML-DSA-65 signing-only Fortitude record created prior to canonical shielded forts1: support. Not a canonical shielded receiving wallet.",
+			Name:              r.Name,
+			Network:           r.Network,
+			DisplayID:         leg.DisplayID,
+			PublicKeyHex:      leg.PublicKeyHex,
+			VaultSecret:       json.RawMessage(vaultSecretCopy),
+			FortCryptoKeypair: kp,
+		}
+		out, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return nil, "", errors.New("failed to encode legacy fortitude recovery export")
+		}
+		return out, FortitudeKindLegacySigning, nil
+	}
+
+	return nil, "", errors.New("unsupported fortitude public key format")
 }
 
 func intsToBytes(vals []int, want int, label string) ([]byte, error) {

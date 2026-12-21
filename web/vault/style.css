@@ -1025,6 +1025,77 @@ pre { white-space: pre-wrap; word-break: break-word; font-size: 11px; background
 #identity-dialog .fine-print { margin: 12px 0; line-height: 1.5; }
 #identity-dialog label { margin-top: 14px; }
 
+.compact-actions { margin: 6px 0 10px; }
+#export-dialog {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: calc(28px + env(safe-area-inset-bottom));
+}
+.fortitude-export-section {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--canvas);
+}
+.fortitude-export-section h3 {
+  margin: 0 0 6px;
+  font-size: 15px;
+}
+.fortitude-export-section p {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.fortitude-export-section label {
+  display: block;
+  margin-top: 10px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink);
+}
+.fortitude-export-section .button,
+.fortitude-export-actions a.button {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+.export-danger-box {
+  border-color: rgba(217, 56, 41, 0.35);
+  background: var(--red-soft);
+}
+.export-ack-row {
+  display: flex !important;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 12px 0 !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  line-height: 1.45;
+  color: var(--ink);
+}
+.export-ack-row input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  margin: 1px 0 0;
+  accent-color: var(--red);
+}
+.fortitude-export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+.fortitude-public-value {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 /* Responsive */
 @media (max-width: 760px) {
   .settings-grid { grid-template-columns: 1fr; }
@@ -1045,12 +1116,16 @@ pre { white-space: pre-wrap; word-break: break-word; font-size: 11px; background
   .identity-card { padding: 15px 16px; gap: 12px; }
   .identity-glyph { width: 38px; height: 38px; border-radius: 10px; font-size: 14px; }
   .identity-actions { flex-direction: column; align-items: flex-end; gap: 2px; }
-  .identity-actions .text-button { min-height: 32px; padding: 4px 8px; font-size: 12px; }
+  .identity-actions .text-button { min-height: 36px; padding: 6px 10px; font-size: 13px; }
   .device-row .text-button { min-height: 38px; flex-shrink: 0; }
   .dialog-actions { flex-direction: column-reverse; }
   .dialog-actions .button { width: 100%; }
+  .fortitude-export-actions { flex-direction: column; }
+  .fortitude-export-actions .button,
+  .fortitude-export-actions a.button { width: 100%; }
   .app-footer { flex-direction: column; gap: 8px; padding: 36px 0 24px; }
   dialog { padding: 22px; border-radius: 18px; }
+  #export-dialog { padding-bottom: calc(22px + env(safe-area-inset-bottom)); }
   .doc { padding: 32px 20px 64px !important; }
   .doc h1 { font-size: 34px; }
 }

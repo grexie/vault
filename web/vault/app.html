@@ -226,8 +226,12 @@
         </select>
       </div>
       <div id="import-fields" hidden>
-        <label for="private-key">Paste your private key</label>
-        <textarea id="private-key" rows="5" maxlength="16384" spellcheck="false" autocomplete="off" data-1p-ignore data-lpignore="true" placeholder="Paste your existing private key"></textarea>
+        <label for="private-key">Paste your private key or choose a recovery file</label>
+        <div class="row-actions compact-actions">
+          <button id="import-key-file-btn" type="button" class="button outline small pill">Choose key / recovery file</button>
+          <input id="import-key-file" type="file" accept="application/json,.json,.pem,.txt" hidden>
+        </div>
+        <textarea id="private-key" rows="5" maxlength="65536" spellcheck="false" autocomplete="off" data-1p-ignore data-lpignore="true" placeholder="Paste your existing private key or load a recovery .json file"></textarea>
         <label for="key-passphrase">Existing SSH key passphrase</label>
         <input id="key-passphrase" type="password" autocomplete="off" data-1p-ignore data-lpignore="true" placeholder="Passphrase for this key, if encrypted">
         <p id="passphrase-note" class="fine-print">Use the key’s existing passphrase, if any. Your passkey protects the saved identity.</p>
@@ -273,9 +277,9 @@
       <h2 id="export-title">Private key</h2>
       <button type="button" data-close="export-dialog" class="close-button" aria-label="Close">×</button>
     </div>
-    <p class="warning">Private material verified with your passkey. Keep it off shared screens, clipboards, and logs. Closing this sheet clears it immediately.</p>
+    <p id="export-warning" class="warning">Private material verified with your passkey. Keep it off shared screens, clipboards, and logs. Closing this sheet clears it immediately.</p>
     <div id="export-content"></div>
-    <div class="row-actions dialog-actions">
+    <div id="export-generic-actions" class="row-actions dialog-actions">
       <button id="export-copy" type="button" class="button pill">Copy private key</button>
       <button id="export-download" type="button" class="button outline pill">Download file</button>
     </div>

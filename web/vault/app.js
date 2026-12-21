@@ -3,6 +3,16 @@ import {b64, unb64, b64url, bytes, seal, open, prfKey, newRoot, sign, envelope, 
 import {verifiedABIs, downloadABI} from "/sourcify.js";
 import {restoredIdentityName} from "/identity-names.js";
 import {formatDuration, createRequestStatus, updateRequestCountdowns} from "/request-time.js";
+import {
+  classifyFortitudeRecord,
+  isCanonicalShieldedFortitude,
+  requestsFingerprint,
+  isUserCancelledError,
+  prepareLocalFile,
+  triggerDownloadLink,
+  shareLocalFile,
+  createFortitudeExporter,
+} from "/fortitude-export.js";
 
 const $ = (id) => document.getElementById(id);
 let session, root, vault, wrappedKey, credentialID, version = 0, mode = "generate", restoring = false, backupFile, restorePreview;
@@ -13,6 +23,12 @@ let toastTimer;
 let onlineAgents = new Set();
 let mcpTokens = [];
 let exportedSecretState = null;
+const activeExportURLs = new Set();
+let exportAutoClearTimer = null;
+let exportDialogGeneration = 0;
+let exportCeremonyInFlight = false;
+let reviewInFlight = false;
+let lastRequestsFingerprint = "";
 
 function toast(message, error = false) {
   const el = $("toast");
@@ -55,8 +71,7 @@ async function api(path, body, method = body === undefined ? "GET" : "POST") {
   return data;
 }
 
-function work(input) {
-  if (!root || !session) return Promise.reject(new Error("Vault is locked"));
+function ensureWorker() {
   if (!worker) {
     worker = new Worker("/worker.js");
     worker.onmessage = ({data}) => {
@@ -73,10 +88,16 @@ function work(input) {
       worker = null;
     };
   }
+  return worker;
+}
+
+function work(input) {
+  if (!root || !session) return Promise.reject(new Error("Vault is locked"));
+  const w = ensureWorker();
   const id = ++nextID;
   return new Promise((resolve, reject) => {
     pending.set(id, {resolve, reject});
-    worker.postMessage({id, input});
+    w.postMessage({id, input});
   });
 }
 
@@ -92,9 +113,33 @@ function show(view) {
   }
 }
 
+function trackExportURL(url) {
+  activeExportURLs.add(url);
+}
+
 function clearExportDialog() {
+  exportDialogGeneration++;
+  clearTimeout(exportAutoClearTimer);
+  exportAutoClearTimer = null;
   exportedSecretState = null;
-  $("export-content")?.replaceChildren();
+  for (const url of activeExportURLs) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+  activeExportURLs.clear();
+  const content = $("export-content");
+  if (content) {
+    for (const input of content.querySelectorAll("input,textarea")) {
+      input.value = "";
+      if (input.type === "checkbox") input.checked = false;
+    }
+    content.replaceChildren();
+  }
+  const actions = $("export-generic-actions");
+  if (actions) actions.hidden = false;
+  const warning = $("export-warning");
+  if (warning) {
+    warning.textContent = "Private material verified with your passkey. Keep it off shared screens, clipboards, and logs. Closing this sheet clears it immediately.";
+  }
 }
 
 function lock() {
@@ -119,6 +164,9 @@ function lock() {
   managementAction = null;
   onlineAgents = new Set();
   mcpTokens = [];
+  exportCeremonyInFlight = false;
+  reviewInFlight = false;
+  lastRequestsFingerprint = "";
   clearExportDialog();
   for (const form of document.querySelectorAll("form")) form.reset();
   for (const input of document.querySelectorAll("input,textarea")) {
@@ -202,6 +250,7 @@ async function loadData() {
   vault.devices ??= [];
   vault.delegates ??= [];
   show("vault-view");
+  ensureWorker();
   render();
   refreshSettingsMeta();
 }
@@ -454,28 +503,52 @@ function render() {
     glyph.dataset.type = identity.type;
     const details = node("div", undefined, "identity-details");
     const title = node("h2", identity.name);
-    title.append(node("span", identity.type + (identity.threshold ? " · all owners" : ""), "badge"));
     if (identity.type === "fortitude") {
-      const recv = identity.publicKey || "";
-      const preview = recv.length > 36 ? recv.slice(0, 22) + "…" + recv.slice(-10) : recv;
-      details.append(title, node("p", identity.address || ""), node("p", preview, "fine-print"));
+      const fortKind = classifyFortitudeRecord(identity);
+      const badgeLabel = fortKind === "shielded"
+        ? "fortitude · shielded"
+        : fortKind === "legacy-signing"
+          ? "fortitude · legacy signing-only"
+          : "fortitude";
+      const badgeClass = fortKind === "legacy-signing" ? "badge amber" : "badge";
+      title.append(node("span", badgeLabel + (identity.threshold ? " · all owners" : ""), badgeClass));
+      if (fortKind === "shielded") {
+        const recv = identity.publicKey || "";
+        const preview = recv.length > 36 ? recv.slice(0, 22) + "…" + recv.slice(-10) : recv;
+        details.append(title, node("p", identity.address || "", "fortitude-public-value"), node("p", preview, "fine-print"));
+      } else if (fortKind === "legacy-signing") {
+        details.append(
+          title,
+          node("p", identity.address || "", "fortitude-public-value"),
+          node("p", "Legacy signing-only key (ML-DSA-65; no forts1: receiving address)", "fine-print"),
+        );
+      } else {
+        details.append(title, node("p", identity.address || "", "fortitude-public-value"));
+      }
     } else {
+      title.append(node("span", identity.type + (identity.threshold ? " · all owners" : ""), "badge"));
       details.append(title, node("p", identity.address || identity.publicKey));
     }
 
     const actions = node("div", undefined, "identity-actions");
     if (identity.type === "fortitude") {
-      const copyRecv = node("button", "Copy forts1:", "text-button");
-      copyRecv.onclick = () => action(copyRecv, async () => {
-        await navigator.clipboard.writeText(identity.publicKey || "");
-        toast("Fortitude receiving address copied");
-      });
+      if (isCanonicalShieldedFortitude(identity)) {
+        const copyRecv = node("button", "Copy forts1:", "text-button");
+        copyRecv.onclick = () => action(copyRecv, async () => {
+          await navigator.clipboard.writeText(identity.publicKey || "");
+          toast("Fortitude receiving address copied");
+        });
+        actions.append(copyRecv);
+      }
       const copyId = node("button", "Copy fort1", "text-button");
       copyId.onclick = () => action(copyId, async () => {
         await navigator.clipboard.writeText(identity.address || "");
         toast("Fortitude display ID copied");
       });
-      actions.append(copyRecv, copyId);
+      const expBtn = node("button", "Export", "text-button accent-text");
+      expBtn.setAttribute("aria-label", `Export ${identity.name}`);
+      expBtn.onclick = () => action(expBtn, () => exportPrivateKey(identity));
+      actions.append(copyId, expBtn);
     } else {
       const copy = node("button", "Copy", "text-button");
       copy.onclick = () => action(copy, async () => {
@@ -549,15 +622,207 @@ function render() {
   if (!vault.delegates.length) $("owner-list").append(node("p", "No delegated owners yet.", "fine-print"));
 }
 
+function renderPreparedSaveControls(container, prepared, labelPrefix) {
+  container.replaceChildren();
+  const row = node("div", undefined, "fortitude-export-actions");
+  const dlLink = node("a", `Save ${labelPrefix} file`, "button pill");
+  dlLink.href = prepared.blobUrl;
+  dlLink.download = prepared.filename;
+  dlLink.rel = "noopener";
+  dlLink.onclick = () => {
+    toast("File save started on this device");
+  };
+  row.append(dlLink);
+  if (prepared.canShare && prepared.file) {
+    const shareBtn = node("button", "Save via Share Sheet", "button outline pill");
+    shareBtn.type = "button";
+    shareBtn.onclick = () => action(shareBtn, async () => {
+      exportCeremonyInFlight = true;
+      try {
+        const outcome = await shareLocalFile({file: prepared.file, filename: prepared.filename});
+        toast(outcome.cancelled ? "Share cancelled" : "Saved via Share Sheet");
+      } finally {
+        exportCeremonyInFlight = false;
+      }
+    });
+    row.append(shareBtn);
+  }
+  const note = node("p", `Ready locally: ${prepared.filename}. Never uploaded to Grexie Vault or copied to clipboard.`, "fine-print compact");
+  container.append(note, row);
+}
+
+async function openFortitudeExportDialog(identity) {
+  const fortKind = classifyFortitudeRecord(identity);
+  if (fortKind === "unknown") {
+    throw new Error("Unsupported Fortitude record format");
+  }
+  const guardEpoch = epoch;
+  const dialogGen = ++exportDialogGeneration;
+  const isSessionFresh = (tok) => tok.epoch === epoch && tok.dialogGen === exportDialogGeneration && Boolean(root && session);
+  const guardToken = {epoch: guardEpoch, dialogGen};
+
+  const exporter = createFortitudeExporter({
+    freshPasskey,
+    verifyWithServer: (identityId, verification) => api("/identities/export-verify", {identityId, verification}),
+    work,
+    isSessionFresh,
+    prepareFile: (opts) => prepareLocalFile({...opts, trackUrl: trackExportURL}),
+  });
+
+  try {
+    await exporter.verifyFreshExport(identity, guardToken);
+  } catch (err) {
+    if (isUserCancelledError(err)) {
+      toast("Export cancelled");
+      return;
+    }
+    throw err;
+  }
+
+  clearExportDialog();
+  const activeGuard = {epoch: guardEpoch, dialogGen: exportDialogGeneration};
+  const isStillActive = () => isSessionFresh(activeGuard);
+
+  $("export-title").textContent = `Export ${identity.name}`;
+  $("export-generic-actions").hidden = true;
+  const warningEl = $("export-warning");
+  if (warningEl) {
+    warningEl.textContent = fortKind === "legacy-signing"
+      ? "Legacy ML-DSA-65 signing-only key (no forts1: shielded receiving address). Private keys stay strictly on this device and are never copied to the clipboard or sent to any server."
+      : "Canonical Fortitude shielded wallet. Private keys stay strictly on this device and are never copied to the clipboard or sent to any server.";
+  }
+
+  const content = $("export-content");
+  const fields = [
+    {label: "Identity", value: identity.name},
+    {label: "Format", value: fortKind === "legacy-signing" ? "Legacy signing-only (ML-DSA-65)" : "Canonical shielded wallet (forts1:)"},
+    {label: "Network", value: identity.network || "mainnet"},
+    {label: "Display ID", value: identity.address || ""},
+  ];
+  if (fortKind === "shielded") {
+    fields.push({label: "Address SHA3-256", value: identity.addressHash || ""});
+    const recv = identity.publicKey || "";
+    fields.push({label: "Receiving address", value: recv.length > 44 ? recv.slice(0, 26) + "…" + recv.slice(-12) : recv});
+  } else {
+    fields.push({label: "Receiving address", value: "None (legacy signing-only record)"});
+  }
+  addFields(content, fields);
+
+  // Section 1 (Recommended): Password-encrypted single-record portable recovery file.
+  const encSection = node("section", undefined, "fortitude-export-section");
+  encSection.append(
+    node("h3", "1. Encrypted recovery file (recommended)"),
+    node("p", "Creates an Argon2id + AES-256-GCM encrypted backup file for this single record inside your browser. Restore it later from Settings → Restore backup."),
+  );
+  const encPassLabel = node("label", "Export password (min 12 characters)");
+  const encPass = node("input");
+  encPass.type = "password";
+  encPass.id = "fort-export-password";
+  encPass.autocomplete = "new-password";
+  encPass.setAttribute("data-1p-ignore", "true");
+  encPass.setAttribute("data-lpignore", "true");
+  encPassLabel.htmlFor = encPass.id;
+
+  const encConfirmLabel = node("label", "Confirm export password");
+  const encConfirm = node("input");
+  encConfirm.type = "password";
+  encConfirm.id = "fort-export-password-confirm";
+  encConfirm.autocomplete = "new-password";
+  encConfirm.setAttribute("data-1p-ignore", "true");
+  encConfirm.setAttribute("data-lpignore", "true");
+  encConfirmLabel.htmlFor = encConfirm.id;
+
+  const encResult = node("div");
+  const encBtn = node("button", "Encrypt recovery file", "button pill");
+  encBtn.type = "button";
+  encBtn.onclick = () => action(encBtn, async () => {
+    const pw = encPass.value;
+    const cf = encConfirm.value;
+    const prepared = await exporter.buildEncryptedExport(identity, pw, cf, activeGuard);
+    encPass.value = "";
+    encConfirm.value = "";
+    if (!isStillActive()) return;
+    renderPreparedSaveControls(encResult, prepared, "encrypted");
+    triggerDownloadLink({blobUrl: prepared.blobUrl, filename: prepared.filename});
+    toast("Encrypted recovery file ready");
+  });
+  const encActions = node("div", undefined, "fortitude-export-actions");
+  encActions.append(encBtn);
+  encSection.append(encPassLabel, encPass, encConfirmLabel, encConfirm, encActions, encResult);
+  content.append(encSection);
+
+  // Section 2 (Explicit opt-in): Unencrypted interoperable private key recovery JSON.
+  const rawSection = node("section", undefined, "fortitude-export-section export-danger-box");
+  rawSection.append(
+    node("h3", "2. Unencrypted interoperable recovery file"),
+    node("p", fortKind === "legacy-signing"
+      ? "Downloads a plaintext JSON file containing this legacy ML-DSA-65 seed and any auxiliary fields stored in the record, plus fort-crypto PqKeypair JSON. Anyone with this file can sign as this identity."
+      : "Downloads a plaintext JSON file containing the spend key, ML-KEM-768 viewing seed, and ML-DSA-65 identity seed in both Vault and fort-crypto ShieldedWallet formats. Anyone with this file can spend and decrypt funds."),
+  );
+  const ackLabel = node("label", undefined, "export-ack-row");
+  const ackBox = node("input");
+  ackBox.type = "checkbox";
+  ackBox.id = "fort-export-ack";
+  ackLabel.append(ackBox, node("span", "I understand this file contains unencrypted private keys and want to download it locally on this device."));
+
+  const rawResult = node("div");
+  const rawBtn = node("button", "Verify with passkey & prepare file", "button danger pill");
+  rawBtn.type = "button";
+  rawBtn.disabled = true;
+  ackBox.onchange = () => { rawBtn.disabled = !ackBox.checked; };
+  rawBtn.onclick = () => action(rawBtn, async () => {
+    exportCeremonyInFlight = true;
+    let outcome;
+    try {
+      outcome = await exporter.buildInteroperableExport(identity, ackBox.checked, activeGuard);
+    } catch (err) {
+      if (isUserCancelledError(err)) {
+        toast("Interoperable export cancelled");
+        return;
+      }
+      throw err;
+    } finally {
+      exportCeremonyInFlight = false;
+      rawBtn.disabled = !ackBox.checked;
+    }
+    if (!isStillActive()) return;
+    renderPreparedSaveControls(rawResult, outcome.prepared, "unencrypted recovery");
+    toast("Recovery file prepared locally — tap Save or Share Sheet below");
+  });
+  // Re-sync ack-gated disabled state after action()'s finally block clears button.disabled.
+  const origOnclick = rawBtn.onclick;
+  rawBtn.onclick = () => {
+    Promise.resolve(origOnclick()).finally(() => {
+      if (ackBox.isConnected) rawBtn.disabled = !ackBox.checked;
+    });
+  };
+  const rawActions = node("div", undefined, "fortitude-export-actions");
+  rawActions.append(rawBtn);
+  rawSection.append(ackLabel, rawActions, rawResult);
+  content.append(rawSection);
+
+  clearTimeout(exportAutoClearTimer);
+  exportAutoClearTimer = setTimeout(() => {
+    if ($("export-dialog")?.open) $("export-dialog").close();
+  }, 120000);
+  if (!$("export-dialog").open) $("export-dialog").showModal();
+}
+
 // Passkey-verified private key export on mobile, tablet, or desktop browser.
 async function exportPrivateKey(identity) {
-  if (identity.type === "fortitude") throw new Error("Plaintext export is disabled for Fortitude wallets; use encrypted Vault backups instead");
   if (identity.threshold) throw new Error("Threshold shares cannot be exported as a single private key");
+  if (identity.type === "fortitude") {
+    return openFortitudeExportDialog(identity);
+  }
+  const generation = epoch;
   const {credential, verification} = await freshPasskey("export:" + identity.id);
   const prf = credential.getClientExtensionResults().prf?.results?.first;
   if (prf) new Uint8Array(prf).fill(0);
+  if (generation !== epoch || !root || !session) throw new Error("Session changed; export cancelled");
   await api("/identities/export-verify", {identityId: identity.id, verification});
+  if (generation !== epoch || !root || !session) throw new Error("Session changed; export cancelled");
 
+  clearExportDialog();
   const rawText = new TextDecoder().decode(unb64(identity.secret));
   const safeName = identity.name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-|-$/g, "") || "identity";
   const content = $("export-content");
@@ -623,13 +888,28 @@ $("export-copy")?.addEventListener("click", () => action($("export-copy"), async
 }));
 $("export-download")?.addEventListener("click", () => action($("export-download"), async () => {
   if (!exportedSecretState) throw new Error("Nothing to download");
-  const href = URL.createObjectURL(new Blob([exportedSecretState.fileText], {type: exportedSecretState.mime}));
-  const a = node("a");
-  a.href = href;
-  a.download = exportedSecretState.filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(href), 1000);
+  const prepared = prepareLocalFile({
+    filename: exportedSecretState.filename,
+    text: exportedSecretState.fileText,
+    mime: exportedSecretState.mime,
+    trackUrl: trackExportURL,
+  });
+  triggerDownloadLink({blobUrl: prepared.blobUrl, filename: prepared.filename});
   toast("Private key file downloaded");
+}));
+
+$("import-key-file-btn")?.addEventListener("click", () => $("import-key-file")?.click());
+$("import-key-file")?.addEventListener("change", () => action(null, async () => {
+  const file = $("import-key-file").files?.[0];
+  if (!file) return;
+  if (file.size > 65536) {
+    $("import-key-file").value = "";
+    throw new Error("Key or recovery file exceeds 64 KiB");
+  }
+  const text = await file.text();
+  $("import-key-file").value = "";
+  $("private-key").value = text;
+  toast("Recovery file loaded locally — verify name and network before saving");
 }));
 
 let managementAction;
@@ -738,6 +1018,9 @@ $("identity-form").onsubmit = event => {
       key,
       password: $("key-passphrase").value,
     });
+    if (type === "fortitude" && mode === "generate" && !isCanonicalShieldedFortitude(identity)) {
+      throw new Error("Reload Vault before creating a Fortitude shielded wallet");
+    }
     await save({...vault, identities: [...vault.identities, identity]});
     $("identity-form").reset();
     $("identity-dialog").close();
@@ -868,14 +1151,22 @@ function describeBundleItemKind(item) {
   return "Reusable credential lease";
 }
 
-async function refreshRequests() {
+async function refreshRequests(force = false) {
   if (!root) return;
+  if (!force && (reviewInFlight || $("review-dialog")?.open)) return;
   try {
     const result = await api("/requests");
+    if (!force && (reviewInFlight || $("review-dialog")?.open)) return;
     const requests = result.requests || [];
+    const fp = requestsFingerprint(requests);
     $("request-count").textContent = requests.length ? String(requests.length) : "";
-    $("request-list").replaceChildren();
     $("request-empty").hidden = !!requests.length;
+    if (!force && fp === lastRequestsFingerprint) {
+      updateRequestCountdowns();
+      return;
+    }
+    lastRequestsFingerprint = fp;
+    $("request-list").replaceChildren();
 
     for (const request of requests) {
       let previewSpec = {};
@@ -897,7 +1188,7 @@ async function refreshRequests() {
       const button = node("button", "Review", "button outline small pill");
       button.disabled = request.status === "pending" && !request.receiver && previewSpec.managed === true;
       if (button.disabled) text.append(node("p", "Waiting for the signing device", "fine-print"));
-      button.onclick = () => action(button, () => reviewRequest(request));
+      button.onclick = () => action(button, () => reviewRequest(request, button));
       card.append(text, button);
       $("request-list").append(card);
     }
@@ -948,7 +1239,12 @@ async function walletContractReview(content, tx, generation) {
   }
 }
 
-async function reviewRequest(request) {
+async function reviewRequest(request, triggerButton = null) {
+  if (reviewInFlight || $("review-dialog")?.open) return;
+  reviewInFlight = true;
+  const originalLabel = triggerButton?.textContent;
+  if (triggerButton) triggerButton.textContent = "Opening…";
+  try {
   const generation = epoch;
   const device = vault.devices.find(d => d.id === request.deviceId);
   if (!device) throw new Error("This device is not pinned in your vault. Pair it before approving.");
@@ -1269,13 +1565,17 @@ async function reviewRequest(request) {
     }
   }
   if (generation !== epoch || !root) throw new Error("Vault locked; review cancelled");
-  $("review-dialog").showModal();
+  if (!$("review-dialog").open) $("review-dialog").showModal();
+  } finally {
+    reviewInFlight = false;
+    if (triggerButton && originalLabel !== undefined) triggerButton.textContent = originalLabel;
+  }
 }
 
 $("decline-request").onclick = () => action($("decline-request"), async () => {
   await api(`/requests/${selectedRequest.request.id}/${selectedRequest.request.status === "approved" ? "revoke" : "decline"}`, {});
   $("review-dialog").close();
-  refreshRequests();
+  refreshRequests(true);
 });
 
 $("approve-request").onclick = () => action($("approve-request"), async () => {
@@ -1316,6 +1616,9 @@ $("approve-request").onclick = () => action($("approve-request"), async () => {
       if (vault.identities.some(i => i.name === spec.identity && i.type === spec.identityType)) throw new Error("This identity name already exists; choose a new name to preserve the existing identity");
       const identity = spec.kind === "import" ? selectedRequest.imported : await work({action: "generate", name: spec.identity, type: spec.identityType, network: spec.network || ""});
       if (!identity) throw new Error("Review the identity before importing");
+      if (spec.kind === "create" && spec.identityType === "fortitude" && !isCanonicalShieldedFortitude(identity)) {
+        throw new Error("Reload Vault before approving a Fortitude shielded wallet creation");
+      }
       await save({...vault, identities: [...vault.identities, identity]});
       const {secret, ...publicIdentity} = identity;
       result = publicIdentity;
@@ -1459,7 +1762,7 @@ $("approve-request").onclick = () => action($("approve-request"), async () => {
   }
   $("review-dialog").close();
   toast("Request approved");
-  refreshRequests();
+  refreshRequests(true);
 });
 
 $("pair-code").addEventListener("input", () => {
@@ -1528,6 +1831,11 @@ if (location.hash) selectTab(location.hash.slice(1));
 setInterval(() => { if (root && !$("requests-panel").hidden) refreshRequests(); }, 2000);
 setInterval(() => { if (root) updateRequestCountdowns(); }, 1000);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && $("export-dialog")?.open) $("export-dialog").close();
+  if (document.hidden && $("export-dialog")?.open && !exportCeremonyInFlight && activeExportURLs.size === 0) {
+    $("export-dialog").close();
+  }
   if (!document.hidden && root) updateRequestCountdowns();
+});
+window.addEventListener("pagehide", () => {
+  clearExportDialog();
 });

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"os"
 	"strings"
@@ -319,5 +320,178 @@ func TestFortitudeNegativeAndSecretRedaction(t *testing.T) {
 	}
 	if _, err := Import("bad-net", "fortitude", "devnet", rec.Secret, nil); err == nil {
 		t.Fatalf("expected Import to reject unknown fortitude network")
+	}
+}
+
+func TestFortitudeRecoveryExportShieldedAndLegacyRoundTrip(t *testing.T) {
+	// 1. Canonical shielded disposable wallet export -> re-import -> validate -> tamper rejection
+	shielded, err := Generate("disposable-shielded", "fortitude", "mainnet")
+	if err != nil {
+		t.Fatalf("generate shielded: %v", err)
+	}
+	if err := Validate(shielded); err != nil {
+		t.Fatalf("validate shielded: %v", err)
+	}
+	var shieldedSec FortitudeWalletSecret
+	if err := json.Unmarshal(shielded.Secret, &shieldedSec); err != nil {
+		t.Fatalf("unmarshal shielded secret: %v", err)
+	}
+
+	shieldedExport, kind, err := BuildFortitudeRecoveryExport(shielded)
+	if err != nil {
+		t.Fatalf("export shielded: %v", err)
+	}
+	if kind != FortitudeKindShielded {
+		t.Fatalf("expected shielded kind, got %q", kind)
+	}
+	reimportedShielded, err := Import("disposable-shielded-restored", "fortitude", "mainnet", shieldedExport, nil)
+	if err != nil {
+		t.Fatalf("reimport shielded recovery export: %v", err)
+	}
+	if reimportedShielded.PublicKey != shielded.PublicKey || reimportedShielded.Address != shielded.Address || reimportedShielded.AddressHash != shielded.AddressHash {
+		t.Fatalf("shielded recovery export round-trip mismatch")
+	}
+	if err := Validate(reimportedShielded); err != nil {
+		t.Fatalf("validate reimported shielded: %v", err)
+	}
+	// Also test importing fortCryptoShieldedWallet standalone (Rust format)
+	var expDoc FortitudeRecoveryExport
+	if err := json.Unmarshal(shieldedExport, &expDoc); err != nil {
+		t.Fatalf("unmarshal shielded export doc: %v", err)
+	}
+	rustOnly, _ := json.Marshal(expDoc.FortCryptoShieldedWallet)
+	fromRust, err := Import("from-rust-shielded", "fortitude", "mainnet", rustOnly, nil)
+	if err != nil {
+		t.Fatalf("import rust ShieldedWallet from export: %v", err)
+	}
+	if fromRust.PublicKey != shielded.PublicKey || fromRust.Address != shielded.Address {
+		t.Fatalf("rust ShieldedWallet round-trip mismatch")
+	}
+	// Tampered recovery export must fail closed without leaking secrets
+	var badShieldedDoc map[string]any
+	_ = json.Unmarshal(shieldedExport, &badShieldedDoc)
+	badShieldedDoc["address_hash"] = strings.Repeat("a", 64)
+	badBytes, _ := json.Marshal(badShieldedDoc)
+	if _, err := Import("bad-shielded", "fortitude", "mainnet", badBytes, nil); err == nil {
+		t.Fatalf("expected tampered shielded recovery export to fail")
+	} else if strings.Contains(err.Error(), shieldedSec.SpendKey) || strings.Contains(err.Error(), shieldedSec.ViewingSeed) || strings.Contains(err.Error(), shieldedSec.Seed) {
+		t.Fatalf("secret leaked in redacted error: %v", err)
+	}
+
+	// 2. Legacy 25f429f signing-only wallet (with auxiliary viewingSeed + spendKey preserved!)
+	legacyRaw := fmt.Sprintf(`{"alg":"ml-dsa-65","seed":"%s","viewingSeed":"%s","spendKey":"%s"}`,
+		shieldedSec.Seed, shieldedSec.ViewingSeed, shieldedSec.SpendKey)
+	legPub, err := ParseFortitudeLegacySecret([]byte(legacyRaw))
+	if err != nil {
+		t.Fatalf("parse legacy 25f429f record: %v", err)
+	}
+	legacyRec := Record{
+		ID:        "synth-legacy-id-1",
+		Name:      "disposable-legacy-aux",
+		Type:      "fortitude",
+		Network:   "mainnet",
+		PublicKey: legPub.PublicKeyHex,
+		Address:   legPub.DisplayID,
+		Secret:    legPub.Canonical,
+	}
+	if !IsFortitudeLegacyPublicKey(legacyRec.PublicKey) {
+		t.Fatalf("expected legacy 3904-char hex ML-DSA-65 pubkey, got len=%d", len(legacyRec.PublicKey))
+	}
+	if legacyRec.AddressHash != "" || !strings.HasPrefix(legacyRec.Address, "fort1") {
+		t.Fatalf("unexpected legacy metadata: addr=%s hash=%s", legacyRec.Address, legacyRec.AddressHash)
+	}
+	if err := Validate(legacyRec); err != nil {
+		t.Fatalf("validate legacy record: %v", err)
+	}
+	// Legacy record encrypted backup/restore round-trip (single-record protected export)
+	passphrase := []byte("synthetic-backup-pass-123")
+	legacyBackupPayload, _ := json.Marshal(map[string]any{"version": 1, "identities": []Record{legacyRec}})
+	legacyEnc, err := backup.Encrypt(passphrase, legacyBackupPayload)
+	if err != nil {
+		t.Fatalf("encrypt legacy single-record backup: %v", err)
+	}
+	legacyDec, err := backup.Decrypt(passphrase, legacyEnc)
+	if err != nil {
+		t.Fatalf("decrypt legacy single-record backup: %v", err)
+	}
+	var decDoc struct {
+		Version    int      `json:"version"`
+		Identities []Record `json:"identities"`
+	}
+	if err := json.Unmarshal(legacyDec, &decDoc); err != nil || len(decDoc.Identities) != 1 {
+		t.Fatalf("decode legacy backup: %v", err)
+	}
+	if err := Validate(decDoc.Identities[0]); err != nil {
+		t.Fatalf("validate restored legacy backup record: %v", err)
+	}
+	// Pure seed-only legacy secret MUST be rejected by shielded ParseFortitudeSecret.
+	seedOnlyLegacy := fmt.Sprintf(`{"alg":"ml-dsa-65","seed":"%s"}`, shieldedSec.Seed)
+	if _, err := ParseFortitudeSecret([]byte(seedOnlyLegacy)); err == nil {
+		t.Fatalf("expected ParseFortitudeSecret to reject seed-only legacy secret")
+	}
+	// Legacy public key MUST be rejected by ParseFortitudeReceivingAddress (no forts1:).
+	if _, err := ParseFortitudeReceivingAddress(legacyRec.PublicKey); err == nil {
+		t.Fatalf("expected ParseFortitudeReceivingAddress to reject legacy 3904-char hex pubkey")
+	}
+	legacyExport, legacyKind, err := BuildFortitudeRecoveryExport(legacyRec)
+	if err != nil {
+		t.Fatalf("export legacy record: %v", err)
+	}
+	if legacyKind != FortitudeKindLegacySigning {
+		t.Fatalf("expected legacy-signing kind, got %q", legacyKind)
+	}
+	var legacyDoc FortitudeRecoveryExport
+	if err := json.Unmarshal(legacyExport, &legacyDoc); err != nil {
+		t.Fatalf("unmarshal legacy export doc: %v", err)
+	}
+	if legacyDoc.Warning == "" || legacyDoc.FortCryptoKeypair == nil || legacyDoc.FortCryptoShieldedWallet != nil {
+		t.Fatalf("unexpected legacy recovery export structure")
+	}
+	// Ensure auxiliary viewingSeed & spendKey were preserved intact inside vaultSecret!
+	var preserved FortitudeLegacySecret
+	if err := json.Unmarshal(legacyDoc.VaultSecret, &preserved); err != nil {
+		t.Fatalf("unmarshal preserved legacy vaultSecret: %v", err)
+	}
+	if preserved.ViewingSeed != shieldedSec.ViewingSeed || preserved.SpendKey != shieldedSec.SpendKey || preserved.Seed != shieldedSec.Seed {
+		t.Fatalf("legacy export dropped auxiliary secret fields")
+	}
+	reimportedLegacy, err := Import("disposable-legacy-restored", "fortitude", "mainnet", legacyExport, nil)
+	if err != nil {
+		t.Fatalf("reimport legacy recovery export: %v", err)
+	}
+	if reimportedLegacy.PublicKey != legacyRec.PublicKey || reimportedLegacy.Address != legacyRec.Address || reimportedLegacy.AddressHash != "" {
+		t.Fatalf("legacy recovery export round-trip mismatch")
+	}
+	// Also test pure seed-only Rust PqKeypair import
+	rustKP, _ := json.Marshal(legacyDoc.FortCryptoKeypair)
+	fromRustKP, err := Import("from-rust-kp", "fortitude", "mainnet", rustKP, nil)
+	if err != nil {
+		t.Fatalf("import rust PqKeypair: %v", err)
+	}
+	if fromRustKP.PublicKey != legacyRec.PublicKey || fromRustKP.Address != legacyRec.Address {
+		t.Fatalf("rust PqKeypair round-trip mismatch")
+	}
+	// Tampered legacy recovery export must fail without leaking seed
+	var badLegacyDoc map[string]any
+	_ = json.Unmarshal(legacyExport, &badLegacyDoc)
+	badLegacyDoc["display_id"] = "fort1invalid"
+	badLegacyBytes, _ := json.Marshal(badLegacyDoc)
+	if _, err := Import("bad-legacy", "fortitude", "mainnet", badLegacyBytes, nil); err == nil {
+		t.Fatalf("expected tampered legacy recovery export to fail")
+	} else if strings.Contains(err.Error(), shieldedSec.Seed) {
+		t.Fatalf("legacy seed leaked in error: %v", err)
+	}
+
+	// Ensure Validate rejects legacy record with forged AddressHash
+	forgedLegacy := legacyRec
+	forgedLegacy.AddressHash = strings.Repeat("b", 64)
+	if err := Validate(forgedLegacy); err == nil {
+		t.Fatalf("expected Validate to reject legacy record with non-empty AddressHash")
+	}
+
+	// Write synthetic exports only when FORT_WRITE_EXPORT_FIXTURES is explicitly set (for offline Rust interop test).
+	if dir := os.Getenv("FORT_WRITE_EXPORT_FIXTURES"); dir != "" {
+		_ = os.WriteFile(dir+"/shielded_export.json", shieldedExport, 0o600)
+		_ = os.WriteFile(dir+"/legacy_export.json", legacyExport, 0o600)
 	}
 }

@@ -101,6 +101,20 @@ func operation(in input) (any, error) {
 				"Runs ML-KEM-768 decapsulation and key-address re-derivation inside your decrypting node. Zero private keys leave Vault.",
 			},
 		}, nil
+	case "build-fortitude-export":
+		var r identity.Record
+		if json.Unmarshal([]byte(in.Data), &r) != nil {
+			return nil, errors.New("invalid fortitude identity")
+		}
+		doc, kind, e := identity.BuildFortitudeRecoveryExport(r)
+		if e != nil {
+			return nil, e
+		}
+		defer clear(doc)
+		return map[string]any{
+			"walletKind": kind,
+			"json":       string(doc),
+		}, nil
 	case "decode-abi":
 		b, e := hex.DecodeString(strings.TrimPrefix(in.Data, "0x"))
 		if e != nil {
