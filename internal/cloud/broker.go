@@ -194,7 +194,7 @@ func (s *Server) submitRequest(w http.ResponseWriter, r *http.Request, d deviceR
 		return
 	}
 	switch q.Kind {
-	case "create", "lookup", "import", "ssh", "age", "ethereum", "bitcoin", "hyperliquid", "wallet-connect", "wallet-sign", "credentials", "api", "autofill", "keychain-import", "bundle":
+	case "create", "lookup", "import", "ssh", "age", "ethereum", "bitcoin", "hyperliquid", "fortitude-verify", "wallet-connect", "wallet-sign", "credentials", "api", "autofill", "keychain-import", "bundle":
 	default:
 		fail(w, 400, "Unsupported request type")
 		return
