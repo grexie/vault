@@ -46,27 +46,31 @@ func apiVault(ctx context.Context, o vaultOptions, args []string) error {
 	if e != nil || u.IsAbs() || u.Host != "" || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || u.Fragment != "" {
 		return errors.New("API path must be relative to the installed provider origin")
 	}
-	if o.Session != "" {
-		if saved, err := readManaged(o); err == nil && saved.Pending.Request.Kind == "bundle" {
-			resp, err := fetchBundleCredentials(ctx, o, vaultwire.BundleCredentialQuery{
-				Identity:     o.Identity,
-				IdentityType: identityType(p),
-				Network:      p.Name,
-			})
-			if err != nil {
-				return err
-			}
-			if resp.Credentials == nil {
-				return errors.New("lease item does not contain HTTP provider credentials")
-			}
-			run, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
-			defer cancel()
-			return runProviderAPIRequest(run, p, *resp.Credentials, method, path, body)
-		}
-	}
 	c, e := loadVault(o)
 	if e != nil {
 		return e
+	}
+	if o.Session != "" {
+		active, err := loadActiveManagedSession(ctx, o, c)
+		if err != nil {
+			return err
+		}
+		resp, err := fetchBundleCredentialsWithSession(ctx, c, active, vaultwire.BundleCredentialQuery{
+			Identity:     o.Identity,
+			IdentityType: identityType(p),
+			Network:      p.Name,
+		})
+		if err != nil {
+			return err
+		}
+		if resp.Credentials == nil {
+			return errors.New("lease item does not contain HTTP provider credentials")
+		}
+		defer clearCredentials(resp.Credentials)
+		run, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
+		defer cancel()
+		go c.Watch(run, active.Saved.Pending.Request.ID, cancel)
+		return runProviderAPIRequest(run, p, *resp.Credentials, method, path, body)
 	}
 	if o.Agent != "" && o.Agent != c.Config.Device.ID {
 		return errors.New("API calls currently run on the requesting user-controlled device")

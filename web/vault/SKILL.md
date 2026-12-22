@@ -164,9 +164,13 @@ vault request --session deploy-30m \
   --duration 30m \
   --reason 'Deploy release and verify S3 assets'
 
+vault --session deploy-30m ssh node-1 'docker service ls'
+vault --session deploy-30m scp ./artifact.tar node-1:/tmp/artifact.tar
 vault --session deploy-30m aws s3 ls
 vault --session deploy-30m gh pr list
+vault --session deploy-30m api github GET /user
 vault --session deploy-30m aws-sts --identity aws2026 --format credential-process
+vault --session deploy-30m decrypt --output secret.txt secret.age
 
 # Renew an active lease before expiry:
 vault renew --session deploy-30m --duration 30m --reason 'Need 30 more minutes to finish verification'
@@ -174,6 +178,8 @@ vault renew --session deploy-30m --duration 30m --reason 'Need 30 more minutes t
 # Revoke when done:
 vault revoke --session deploy-30m
 ```
+
+When `--session NAME` is supplied on `ssh`, `scp`, `aws`, `gh`, `docker`, `cloudflare`, `wrangler`, `run`, `api`, `aws-sts`, or `decrypt`, Vault reuses that exact approved lease without overwriting, deleting, or revoking it on exit. A missing, invalid, expired, revoked, declined, pending, or mismatched session stops with an explicit error and never falls back to a new approval prompt. For multi-SSH bundles, pass `--identity NAME` to select the approved SSH key. Omit `--session` only when deliberately requesting a one-off operation.
 
 For AWS temporary credentials with IAM role assumption, pass `--role-arn arn:aws:iam::ACCOUNT:role/ROLE` (or `--key aws:NAME:sts:arn:aws:iam::ACCOUNT:role/ROLE`), optional `--role-session` and `--external-id`, or configure default `roleArn` / `externalId` fields on the AWS identity.
 

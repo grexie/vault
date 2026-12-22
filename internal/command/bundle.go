@@ -125,27 +125,28 @@ type bundleCredResponse struct {
 
 func fetchBundleCredentials(ctx context.Context, o vaultOptions, query vaultwire.BundleCredentialQuery) (bundleCredResponse, error) {
 	var resp bundleCredResponse
-	saved, err := readManaged(o)
-	if err != nil {
-		return resp, err
-	}
-	if saved.Pending.Request.Kind != "bundle" {
-		return resp, errors.New("session is not a credential/bundle lease")
-	}
 	c, err := loadVault(o)
 	if err != nil {
 		return resp, err
 	}
-	state, err := c.Status(ctx, saved.Pending.Request.ID)
+	active, err := loadActiveManagedSession(ctx, o, c)
 	if err != nil {
 		return resp, err
 	}
-	if state.Status != "approved" {
-		return resp, fmt.Errorf("session %s is %s", o.Session, state.Status)
+	return fetchBundleCredentialsWithSession(ctx, c, active, query)
+}
+
+func fetchBundleCredentialsWithSession(ctx context.Context, c *device.Client, active activeManagedSession, query vaultwire.BundleCredentialQuery) (bundleCredResponse, error) {
+	var resp bundleCredResponse
+	if err := validateBundleCredentialMatch(active, query); err != nil {
+		return resp, err
 	}
 	qBytes, _ := json.Marshal(query)
-	raw, err := managedRPC(ctx, c, saved.Endpoint, saved.Pending, state, "bundle-credential", qBytes)
+	raw, err := managedRPC(ctx, c, active.Saved.Endpoint, active.Saved.Pending, active.State, "bundle-credential", qBytes)
 	if err != nil {
+		if errors.Is(err, device.ErrPending) {
+			return resp, fmt.Errorf("signing device does not hold an active lease for session %q", active.Saved.Pending.Request.Session)
+		}
 		return resp, err
 	}
 	defer clear(raw)
@@ -173,9 +174,9 @@ func awsSTSCommand(ctx context.Context, o vaultOptions, args []string) error {
 	f.StringVar(&o.AgentURL, "agent-url", o.AgentURL, "signing device HTTPS endpoint")
 	f.DurationVar(&o.Duration, "duration", o.Duration, "STS lease duration")
 	f.DurationVar(&o.Timeout, "timeout", o.Timeout, "approval wait timeout")
-	roleARN := f.String("role-arn", "", "optional IAM Role ARN for STS AssumeRole")
-	roleSession := f.String("role-session", "", "optional STS RoleSessionName")
-	externalID := f.String("external-id", "", "optional STS ExternalId")
+	roleARN := f.String("role-arn", o.RoleARN, "optional IAM Role ARN for STS AssumeRole")
+	roleSession := f.String("role-session", o.RoleSession, "optional STS RoleSessionName")
+	externalID := f.String("external-id", o.ExternalID, "optional STS ExternalId")
 	region := f.String("region", "", "optional AWS region override")
 	format := f.String("format", "json", "output format: json, credential-process, or env")
 	if err := f.Parse(args); err != nil {
@@ -249,6 +250,9 @@ func awsSTSCommand(ctx context.Context, o vaultOptions, args []string) error {
 		if err := json.Unmarshal(raw, &resp); err != nil {
 			return errors.New("invalid STS reply from signing device")
 		}
+	}
+	if resp.Credentials != nil {
+		defer clearCredentials(resp.Credentials)
 	}
 	if resp.STS == nil {
 		return errors.New("signing device did not return AWS STS credentials")

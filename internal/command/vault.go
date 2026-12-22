@@ -74,6 +74,11 @@ func newVaultCommand(ctx context.Context, args []string) (bool, error) {
 	if o.Duration < time.Second || o.Duration > 48*time.Hour || o.Timeout < time.Second || o.Timeout > 15*time.Minute {
 		return true, errors.New("duration must be 1s–48h; approval timeout must be 1s–15m")
 	}
+	absConfig, err := filepath.Abs(o.Config)
+	if err != nil {
+		return true, err
+	}
+	o.Config = absConfig
 	cmd, tail := rest[0], rest[1:]
 	switch cmd {
 	case "ensure", "ssh-config", "_ssh-inherited":
@@ -306,54 +311,65 @@ func wrapVault(ctx context.Context, o vaultOptions, name string, args []string) 
 	if p.CLI == nil {
 		return errors.New("provider has no CLI integration; use autofill")
 	}
-	// If --session points to an active multi-key/bundle lease on the decrypting node,
-	// reuse it across multiple commands without re-prompting or revoking on exit.
-	if o.Session != "" {
-		if saved, err := readManaged(o); err == nil && saved.Pending.Request.Kind == "bundle" {
-			awsMode := ""
-			if name == "aws" && (o.STS || o.RoleARN != "") {
-				awsMode = "sts"
-			}
-			resp, err := fetchBundleCredentials(ctx, o, vaultwire.BundleCredentialQuery{
-				Identity:        o.Identity,
-				IdentityType:    identityType(p),
-				Network:         p.Name,
-				AWSMode:         awsMode,
-				RoleARN:         o.RoleARN,
-				RoleSession:     o.RoleSession,
-				ExternalID:      o.ExternalID,
-				DurationSeconds: int64(o.Duration / time.Second),
-			})
-			if err != nil {
-				return err
-			}
-			var credentials provider.Credentials
-			if resp.STS != nil {
-				fields := map[string]string{
-					"accessKeyId":     resp.STS.AccessKeyID,
-					"secretAccessKey": resp.STS.SecretAccessKey,
-					"sessionToken":    resp.STS.SessionToken,
-				}
-				if resp.STS.Region != "" {
-					fields["region"] = resp.STS.Region
-				}
-				credentials = provider.Credentials{Provider: "aws", Fields: fields}
-			} else if resp.Credentials != nil {
-				credentials = *resp.Credentials
-			} else {
-				return errors.New("no credentials returned from lease")
-			}
-			if e = p.ValidateCredentials(credentials); e != nil {
-				return e
-			}
-			run, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
-			defer cancel()
-			return provider.Run(run, p, credentials, args, os.Stdin, os.Stdout, os.Stderr)
-		}
-	}
 	c, e := loadVault(o)
 	if e != nil {
 		return e
+	}
+	// If --session is explicitly supplied, fail closed on missing/invalid/expired/
+	// revoked/mismatched sessions rather than falling back to a new approval prompt.
+	if o.Session != "" {
+		active, err := loadActiveManagedSession(ctx, o, c)
+		if err != nil {
+			return err
+		}
+		awsMode := ""
+		if name == "aws" && (o.STS || o.RoleARN != "") {
+			awsMode = "sts"
+		}
+		resp, err := fetchBundleCredentialsWithSession(ctx, c, active, vaultwire.BundleCredentialQuery{
+			Identity:        o.Identity,
+			IdentityType:    identityType(p),
+			Network:         p.Name,
+			AWSMode:         awsMode,
+			RoleARN:         o.RoleARN,
+			RoleSession:     o.RoleSession,
+			ExternalID:      o.ExternalID,
+			DurationSeconds: int64(o.Duration / time.Second),
+		})
+		if err != nil {
+			return err
+		}
+		if resp.Credentials != nil {
+			defer clearCredentials(resp.Credentials)
+		}
+		var credentials provider.Credentials
+		if resp.STS != nil {
+			fields := map[string]string{
+				"accessKeyId":     resp.STS.AccessKeyID,
+				"secretAccessKey": resp.STS.SecretAccessKey,
+				"sessionToken":    resp.STS.SessionToken,
+			}
+			if resp.STS.Region != "" {
+				fields["region"] = resp.STS.Region
+			}
+			credentials = provider.Credentials{Provider: "aws", Fields: fields}
+		} else if resp.Credentials != nil {
+			fields := make(map[string]string, len(resp.Credentials.Fields))
+			for k, v := range resp.Credentials.Fields {
+				fields[k] = v
+			}
+			credentials = provider.Credentials{Provider: resp.Credentials.Provider, Fields: fields}
+		} else {
+			return errors.New("no credentials returned from lease")
+		}
+		defer clearCredentials(&credentials)
+		if e = p.ValidateCredentials(credentials); e != nil {
+			return e
+		}
+		run, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
+		defer cancel()
+		go c.Watch(run, active.Saved.Pending.Request.ID, cancel)
+		return provider.Run(run, p, credentials, args, os.Stdin, os.Stdout, os.Stderr)
 	}
 	if o.Agent != "" && o.Agent != c.Config.Device.ID {
 		return errors.New("command wrappers release credentials only to the calling device")

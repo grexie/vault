@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -21,7 +20,6 @@ import (
 
 	"filippo.io/age"
 	"github.com/grexie/vault/internal/ageio"
-	"github.com/grexie/vault/internal/cloudstore"
 	"github.com/grexie/vault/internal/device"
 	"github.com/grexie/vault/internal/deviceagent"
 	"github.com/grexie/vault/internal/vaultwire"
@@ -62,7 +60,7 @@ func readManaged(o vaultOptions) (savedSession, error) {
 	if e != nil {
 		return s, e
 	}
-	b, e := cloudstore.ReadSecret(file, 1024*1024)
+	b, e := readPrivateNoFollow(file, 1024*1024)
 	if e != nil {
 		return s, errors.New("session not found")
 	}
@@ -99,10 +97,15 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 		return agentVault(ctx, o, args)
 	}
 	if cmd == "_device-bridge" {
-		if len(args) != 1 {
+		f := flags("_device-bridge")
+		bridgeIdentity := f.String("identity", "", "optional bundle SSH identity name")
+		if e := f.Parse(args); e != nil {
+			return e
+		}
+		if f.NArg() != 1 {
 			return errors.New("internal bridge requires session file")
 		}
-		b, e := cloudstore.ReadSecret(args[0], 1024*1024)
+		b, e := readPrivateNoFollow(f.Arg(0), 1024*1024)
 		if e != nil {
 			return e
 		}
@@ -110,7 +113,7 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 		if json.Unmarshal(b, &s) != nil {
 			return errors.New("invalid session")
 		}
-		return serveManagedBridge(ctx, s)
+		return serveManagedBridge(ctx, s, *bridgeIdentity)
 	}
 	if cmd == "encrypt" || cmd == "decrypt" {
 		return managedCrypt(ctx, o, cmd, args)
@@ -157,11 +160,41 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 		if device.ValidateServer(o.AgentURL) != nil {
 			return errors.New("agent endpoint must use HTTPS or literal loopback")
 		}
-		if old, e := readManaged(o); e == nil {
+		if e := os.MkdirAll(filepath.Dir(file), 0700); e != nil {
+			return e
+		}
+		if e := verifyPrivateDir(filepath.Dir(file)); e != nil {
+			return e
+		}
+		lock, e := nativeSessionLock(ctx, file+".lock")
+		if e != nil {
+			return e
+		}
+		defer lock.Close()
+		if old, _, e := readManagedStrict(o); e == nil {
 			state, e := c.Status(ctx, old.Pending.Request.ID)
-			if e == nil && (state.Status == "pending" || state.Status == "approved") {
-				return errors.New("session already exists; use wait, renew or revoke")
+			if e != nil {
+				var apiError *device.APIError
+				if !(errors.As(e, &apiError) && apiError.Status == 404 && nativeExpired(c, old, time.Now())) {
+					return fmt.Errorf("session %q already exists and cannot be verified before replacing: %w", o.Session, e)
+				}
+			} else {
+				switch state.Status {
+				case "pending":
+					if time.Now().Before(old.Pending.Request.ExpiresAt) {
+						return errors.New("session already exists; use wait, renew or revoke")
+					}
+				case "approved":
+					if state.ExpiresAt.IsZero() || time.Now().Before(state.ExpiresAt) || !nativeExpired(c, old, time.Now()) {
+						return errors.New("session already exists; use wait, renew or revoke")
+					}
+				case "declined", "revoked", "completed", "expired":
+				default:
+					return errors.New("session already exists with unexpected status")
+				}
 			}
+		} else if _, statErr := os.Lstat(file); !os.IsNotExist(statErr) {
+			return fmt.Errorf("session %q already exists and cannot be overwritten: %w", o.Session, e)
 		}
 		var q vaultwire.Request
 		if len(keys) > 0 {
@@ -215,12 +248,17 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 		}
 		return waitManaged(ctx, o, c, s)
 	case "renew":
-		old, e := readManaged(o)
+		old, _, e := readManagedStrict(o)
 		if e != nil {
 			return e
 		}
 		if o.Duration < time.Second || o.Duration > 48*time.Hour {
 			return errors.New("duration must be 1s–48h")
+		}
+		if *noWait {
+			if st, stErr := c.Status(ctx, old.Pending.Request.ID); stErr != nil || (st.Status == "approved" && (st.ExpiresAt.IsZero() || time.Now().Before(st.ExpiresAt))) {
+				return errors.New("renew --no-wait cannot overwrite an active or unverifiable session; omit --no-wait or choose a new --session name")
+			}
 		}
 		reason := strings.TrimSpace(o.Reason)
 		if reason == "" {
@@ -272,15 +310,18 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 			}
 			select {
 			case <-waitCtx.Done():
+				c.CloseRequest(p.Request.ID)
 				return waitCtx.Err()
 			case <-time.After(250 * time.Millisecond):
 			}
 		}
 		if e != nil {
+			c.CloseRequest(p.Request.ID)
 			return e
 		}
 		raw, _ := json.Marshal(renewed)
 		if e = device.SavePrivate(file, raw); e != nil {
+			c.CloseRequest(p.Request.ID)
 			return e
 		}
 		if prev.ID != "" && prev.ID != p.Request.ID {
@@ -288,13 +329,13 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 		}
 		return waitManaged(ctx, o, c, renewed)
 	case "wait":
-		s, e := readManaged(o)
+		s, _, e := readManagedStrict(o)
 		if e != nil {
 			return e
 		}
 		return waitManaged(ctx, o, c, s)
 	case "status":
-		s, e := readManaged(o)
+		s, _, e := readManagedStrict(o)
 		if e != nil {
 			return e
 		}
@@ -304,7 +345,7 @@ func managedCommand(ctx context.Context, o vaultOptions, cmd string, args []stri
 		}
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"id": state.ID, "session": state.Session, "status": state.Status, "expiresAt": state.ExpiresAt})
 	case "revoke":
-		s, e := readManaged(o)
+		s, _, e := readManagedStrict(o)
 		if e != nil {
 			return e
 		}
@@ -355,45 +396,74 @@ func waitManagedOutput(ctx context.Context, o vaultOptions, c *device.Client, s 
 			"items":     s.Pending.Request.Items,
 		})
 	}
-	socket, e := managedSocket(s)
+	state, e = c.Status(wait, s.Pending.Request.ID)
 	if e != nil {
 		return e
 	}
-	if conn, e := net.DialTimeout("unix", socket, time.Second); e == nil {
-		conn.Close()
-		fmt.Fprintln(output, socket)
-		return nil
-	}
-	if _, e = os.Lstat(socket); e == nil {
-		return errors.New("stale socket exists; remove it after confirming no bridge is running")
-	}
-	exe, e := os.Executable()
+	auth, _, e := c.Authorization(s.Pending, state)
 	if e != nil {
-		return e
+		return fmt.Errorf("session %q authorization is invalid or expired: %w", s.Pending.Request.Session, e)
 	}
 	file, e := managedFile(o)
 	if e != nil {
 		return e
 	}
-	command := exec.Command(exe, "--config", s.Config, "_device-bridge", file)
-	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if e = command.Start(); e != nil {
-		return e
-	}
-	command.Process.Release()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, e := net.DialTimeout("unix", socket, 100*time.Millisecond)
-		if e == nil {
-			conn.Close()
+	active := activeManagedSession{File: file, Saved: s, State: state, Auth: auth}
+	if s.Pending.Request.Kind == "bundle" {
+		allSSH := authorizedBundleSSHItems(active)
+		if len(allSSH) == 1 {
+			if o.Identity != "" {
+				if _, _, e := resolveSessionSSH(active, o.Identity); e != nil {
+					return e
+				}
+			}
+			socket, e := ensureManagedBridge(wait, c, active, "")
+			if e != nil {
+				return e
+			}
 			fmt.Fprintln(output, socket)
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		if o.Identity != "" {
+			_, bridgeIdentity, e := resolveSessionSSH(active, o.Identity)
+			if e != nil {
+				return e
+			}
+			socket, e := ensureManagedBridge(wait, c, active, bridgeIdentity)
+			if e != nil {
+				return e
+			}
+			fmt.Fprintln(output, socket)
+			return nil
+		}
+		out := map[string]any{
+			"id":        s.Pending.Request.ID,
+			"session":   s.Pending.Request.Session,
+			"status":    "approved",
+			"expiresAt": auth.ExpiresAt,
+			"items":     s.Pending.Request.Items,
+		}
+		if len(allSSH) > 0 {
+			sockets := make(map[string]string, len(allSSH))
+			for _, it := range allSSH {
+				socket, e := ensureManagedBridge(wait, c, active, it.Identity)
+				if e != nil {
+					return e
+				}
+				sockets[it.Identity] = socket
+			}
+			out["sockets"] = sockets
+		}
+		return json.NewEncoder(output).Encode(out)
 	}
-	return errors.New("client-local SSH bridge did not start")
+	socket, e := ensureManagedBridge(wait, c, active, "")
+	if e != nil {
+		return e
+	}
+	fmt.Fprintln(output, socket)
+	return nil
 }
-func serveManagedBridge(ctx context.Context, s savedSession) error {
+func serveManagedBridge(ctx context.Context, s savedSession, bridgeIdentity string) error {
 	cfg, e := device.Load(s.Config)
 	if e != nil {
 		return e
@@ -409,7 +479,7 @@ func serveManagedBridge(ctx context.Context, s savedSession) error {
 	}
 	scope, cancel := context.WithDeadline(ctx, auth.ExpiresAt)
 	defer cancel()
-	socket, e := managedSocket(s)
+	socket, e := managedSocketForIdentity(s, bridgeIdentity)
 	if e != nil {
 		return e
 	}
@@ -438,6 +508,7 @@ func serveManagedBridge(ctx context.Context, s savedSession) error {
 			}
 		}
 	}()
+	useBundleSSH := bridgeIdentity != "" && s.Pending.Request.Kind == "bundle"
 	for {
 		conn, e := listener.Accept()
 		if e != nil {
@@ -448,6 +519,13 @@ func serveManagedBridge(ctx context.Context, s savedSession) error {
 		}
 		go func() {
 			serveManagedSSHConn(scope, conn, func(message []byte) ([]byte, error) {
+				if useBundleSSH {
+					qBytes, err := json.Marshal(vaultwire.BundleSSHQuery{Identity: bridgeIdentity, Message: message})
+					if err != nil {
+						return nil, err
+					}
+					return c.RPC(scope, s.Endpoint, s.Pending, state, "bundle-ssh", qBytes)
+				}
 				return c.RPC(scope, s.Endpoint, s.Pending, state, "ssh", message)
 			})
 		}()
@@ -554,16 +632,40 @@ func managedSSH(ctx context.Context, o vaultOptions, cmd string, args []string) 
 	if len(args) == 0 {
 		return errors.New("supply native SSH/SCP arguments")
 	}
-	if len(strings.TrimSpace(o.Reason)) < 8 {
-		return errors.New("supply --reason before ssh/scp")
-	}
-	if o.Session == "" {
-		o.Session = "ssh-" + device.RandomID()[:16]
+	if err := validateManagedSSHArgs(cmd, args); err != nil {
+		return err
 	}
 	c, e := loadVault(o)
 	if e != nil {
 		return e
 	}
+	if o.Session != "" {
+		active, e := loadActiveManagedSession(ctx, o, c)
+		if e != nil {
+			return e
+		}
+		pubKey, bridgeIdentity, e := resolveSessionSSH(active, o.Identity)
+		if e != nil {
+			return e
+		}
+		socket, e := ensureManagedBridge(ctx, c, active, bridgeIdentity)
+		if e != nil {
+			return e
+		}
+		scope, cancel := context.WithDeadline(ctx, active.Auth.ExpiresAt)
+		defer cancel()
+		go c.Watch(scope, active.Saved.Pending.Request.ID, cancel)
+		temp, e := os.MkdirTemp("", "grexie-vault-ssh-")
+		if e != nil {
+			return e
+		}
+		defer os.RemoveAll(temp)
+		return runManagedSSHChild(scope, cmd, args, socket, pubKey, temp)
+	}
+	if len(strings.TrimSpace(o.Reason)) < 8 {
+		return errors.New("supply --reason before ssh/scp (or --session to reuse an existing lease)")
+	}
+	o.Session = "ssh-" + device.RandomID()[:16]
 	managedSettings(&o, c)
 	q := requestSpec(o, "ssh", o.Identity, "ssh", nil)
 	q.Managed = true
@@ -573,26 +675,31 @@ func managedSSH(ctx context.Context, o vaultOptions, cmd string, args []string) 
 		return e
 	}
 	defer c.CloseRequest(p.Request.ID)
+	authorization, _, e := c.Authorization(p, state)
+	if e != nil {
+		return e
+	}
+	temp, e := os.MkdirTemp("", "grexie-vault-ssh-")
+	if e != nil {
+		return e
+	}
+	defer os.RemoveAll(temp)
+	if e = os.Chmod(temp, 0700); e != nil {
+		return e
+	}
 	s := savedSession{Config: o.Config, Endpoint: o.AgentURL, Pending: p}
-	file, e := managedFile(o)
-	if e != nil {
-		return e
-	}
+	tempFile := filepath.Join(temp, "session.json")
 	b, _ := json.Marshal(s)
-	if e = device.SavePrivate(file, b); e != nil {
+	if e = device.SavePrivate(tempFile, b); e != nil {
 		return e
 	}
-	defer os.Remove(file)
-	// Start the bridge without mixing its socket-only output into SSH stdout.
-	exe, e := os.Executable()
+	// Start the per-invocation bridge from the temporary file so one-off SSH/SCP
+	// never overwrites or deletes any caller session in sessions/.
+	stopBridge, e := startOneOffBridge(o.Config, tempFile)
 	if e != nil {
 		return e
 	}
-	bridge := exec.Command(exe, "--config", o.Config, "_device-bridge", file)
-	if e = bridge.Start(); e != nil {
-		return e
-	}
-	defer func() { bridge.Process.Signal(syscall.SIGTERM); bridge.Wait() }()
+	defer stopBridge()
 	socket, e := managedSocket(s)
 	if e != nil {
 		return e
@@ -600,48 +707,30 @@ func managedSSH(ctx context.Context, o vaultOptions, cmd string, args []string) 
 	deadline := time.Now().Add(10 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
-		conn, e := net.DialTimeout("unix", socket, 100*time.Millisecond)
-		if e == nil {
-			conn.Close()
-			ready = true
-			break
+		exists, err := safeManagedSocketCheck(socket)
+		if err != nil {
+			return err
 		}
-		time.Sleep(100 * time.Millisecond)
+		if exists {
+			if conn, e := net.DialTimeout("unix", socket, 100*time.Millisecond); e == nil {
+				conn.Close()
+				ready = true
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	if !ready {
 		return errors.New("SSH bridge did not start")
 	}
-	authorization, _, e := c.Authorization(p, state)
-	if e != nil {
-		return e
-	}
 	scope, cancel := context.WithDeadline(ctx, authorization.ExpiresAt)
 	defer cancel()
-	temp, e := os.MkdirTemp("", "grexie-vault-ssh-")
-	if e != nil {
-		return e
-	}
-	defer os.RemoveAll(temp)
-	home, e := os.UserHomeDir()
-	if e != nil {
-		return e
-	}
-	config, e := prepareManagedSSH(temp, home, "/etc/ssh/ssh_config", socket, authorization.PublicKey, args, cmd)
-	if e != nil {
-		return e
-	}
-	native := []string{"-F", config}
-
-	if len(args) > 0 && args[0] == "--" {
-		args = args[1:]
-	}
-	native = append(native, args...)
-	child := exec.CommandContext(scope, cmd, native...)
-	child.Env = append(os.Environ(), "SSH_AUTH_SOCK="+socket)
-	child.Stdin = os.Stdin
-	child.Stdout = os.Stdout
-	child.Stderr = os.Stderr
-	return child.Run()
+	go c.Watch(scope, p.Request.ID, cancel)
+	return runManagedSSHChild(scope, cmd, args, socket, authorization.PublicKey, temp)
 }
 func managedCrypt(ctx context.Context, o vaultOptions, cmd string, args []string) error {
 	f := flags(cmd)
@@ -696,41 +785,54 @@ func managedCrypt(ctx context.Context, o vaultOptions, cmd string, args []string
 	if e != nil {
 		return e
 	}
-	managedSettings(&o, c)
+	var sessionActive *activeManagedSession
+	var useBundleAge bool
+	var bundleAgeIdentity string
+	if o.Session != "" {
+		active, e := loadActiveManagedSession(ctx, o, c)
+		if e != nil {
+			return e
+		}
+		useBundleAge, bundleAgeIdentity, e = resolveSessionAge(active, o.Identity)
+		if e != nil {
+			return e
+		}
+		sessionActive = &active
+	} else {
+		managedSettings(&o, c)
+	}
 	return cryptFiles(input, *out, func(dst io.Writer, src io.Reader) error {
 		return ageio.Decrypt(dst, src, func(header []byte) ([]byte, error) {
-			var p device.Pending
-			var state vaultwire.RequestState
-			endpoint := o.AgentURL
-			if o.Session != "" {
-				saved, e := readManaged(o)
-				if e != nil {
-					return nil, e
+			if sessionActive != nil {
+				var out []byte
+				var err error
+				if useBundleAge {
+					qBytes, mErr := json.Marshal(vaultwire.BundleAgeQuery{Identity: bundleAgeIdentity, Header: header})
+					if mErr != nil {
+						return nil, mErr
+					}
+					out, err = managedRPC(ctx, c, sessionActive.Saved.Endpoint, sessionActive.Saved.Pending, sessionActive.State, "bundle-age", qBytes)
+				} else {
+					out, err = managedRPC(ctx, c, sessionActive.Saved.Endpoint, sessionActive.Saved.Pending, sessionActive.State, "age", header)
 				}
-				if saved.Pending.Request.Kind != "age" && !(saved.Pending.Request.Kind == "bundle" && bundleHasKind(saved.Pending.Request.Items, "age")) {
-					return nil, errors.New("session does not allow age decryption")
+				if errors.Is(err, device.ErrPending) {
+					return nil, fmt.Errorf("signing device does not hold an active lease for session %q", sessionActive.Saved.Pending.Request.Session)
 				}
-				p = saved.Pending
-				endpoint = saved.Endpoint
-				state, e = c.Status(ctx, p.Request.ID)
-				if e != nil {
-					return nil, e
-				}
-			} else {
-				if len(strings.TrimSpace(o.Reason)) < 8 {
-					return nil, errors.New("one-shot decryption requires --reason")
-				}
-				q := requestSpec(o, "age", o.Identity, "ssh", header)
-				q.Managed = true
-				q.Duration = 60
-				q.AgentID = o.Agent
-				p, state, e = waitVault(ctx, c, o, q)
-				if e != nil {
-					return nil, e
-				}
-				defer c.CloseRequest(p.Request.ID)
+				return out, err
 			}
-			return managedRPC(ctx, c, endpoint, p, state, "age", header)
+			if len(strings.TrimSpace(o.Reason)) < 8 {
+				return nil, errors.New("one-shot decryption requires --reason")
+			}
+			q := requestSpec(o, "age", o.Identity, "ssh", header)
+			q.Managed = true
+			q.Duration = 60
+			q.AgentID = o.Agent
+			p, state, e := waitVault(ctx, c, o, q)
+			if e != nil {
+				return nil, e
+			}
+			defer c.CloseRequest(p.Request.ID)
+			return managedRPC(ctx, c, o.AgentURL, p, state, "age", header)
 		})
 	})
 }

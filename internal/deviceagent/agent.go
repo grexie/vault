@@ -253,7 +253,8 @@ func (a *Agent) poll(ctx context.Context) {
 			}
 			if q.Kind == "ssh" {
 				l.ring = agent.NewKeyring()
-				e = l.ring.Add(agent.AddedKey{PrivateKey: key, Comment: q.Identity, LifetimeSecs: uint32(time.Until(approval.ExpiresAt).Seconds())})
+				lifetime := uint32(max(1, int64(time.Until(approval.ExpiresAt).Seconds())))
+				e = l.ring.Add(agent.AddedKey{PrivateKey: key, Comment: q.Identity, LifetimeSecs: lifetime})
 			} else {
 				switch k := key.(type) {
 				case ed25519.PrivateKey:

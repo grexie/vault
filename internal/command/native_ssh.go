@@ -116,13 +116,33 @@ func nativeSocketCandidate(socket string) bool {
 func validateNativeScope(o vaultOptions, c *device.Client, s savedSession, inherited bool) error {
 	q := s.Pending.Request
 	var signed vaultwire.Request
-	if vaultwire.Verify(c.Config.Device.PublicKey, "request", s.Pending.Signed, &signed) != nil || !reflect.DeepEqual(q, signed) || s.Config != o.Config || s.Endpoint != o.AgentURL || q.DeviceID != c.Config.Device.ID || q.AgentID != o.Agent || q.Identity != o.Identity || q.IdentityType != "ssh" || q.Kind != "ssh" || !q.Managed || len(q.Payload) != 0 {
+	if vaultwire.Verify(c.Config.Device.PublicKey, "request", s.Pending.Signed, &signed) != nil || !reflect.DeepEqual(q, signed) || s.Config != o.Config || s.Endpoint != o.AgentURL || q.DeviceID != c.Config.Device.ID || q.AgentID != o.Agent || !q.Managed || len(q.Payload) != 0 {
 		return errors.New("saved SSH request does not match this device, identity or signing agent")
 	}
-	if !inherited && (q.Session != o.Session || q.Reason != o.Reason || q.Duration != int64(o.Duration/time.Second)) {
-		return errors.New("session already has a different justification or duration; revoke it or choose another session name")
+	if !inherited {
+		if q.Identity != o.Identity || q.IdentityType != "ssh" || q.Kind != "ssh" {
+			return errors.New("saved SSH request does not match this device, identity or signing agent")
+		}
+		if q.Session != o.Session || q.Reason != o.Reason || q.Duration != int64(o.Duration/time.Second) {
+			return errors.New("session already has a different justification or duration; revoke it or choose another session name")
+		}
+		return nil
 	}
-	return nil
+	if q.Kind == "ssh" {
+		if q.Identity != o.Identity || q.IdentityType != "ssh" {
+			return errors.New("saved SSH request does not match this device, identity or signing agent")
+		}
+		return nil
+	}
+	if q.Kind == "bundle" && q.IdentityType == "bundle" {
+		for _, it := range q.Items {
+			if it.Kind == "ssh" && it.IdentityType == "ssh" && it.Identity == o.Identity {
+				return nil
+			}
+		}
+		return errors.New("inherited bundle lease does not authorize this SSH identity")
+	}
+	return errors.New("saved SSH request does not match this device, identity or signing agent")
 }
 
 func validateInheritedNative(ctx context.Context, o vaultOptions, c *device.Client, socket string) error {
@@ -157,8 +177,27 @@ func validateInheritedNative(ctx context.Context, o vaultOptions, c *device.Clie
 		if e != nil {
 			continue
 		}
-		expected, e := managedSocket(s)
-		if e != nil || filepath.Base(expected) != filepath.Base(target) {
+		matched := false
+		if s.Pending.Request.Kind == "ssh" {
+			expected, err := managedSocket(s)
+			matched = err == nil && filepath.Base(expected) == filepath.Base(target)
+		} else if s.Pending.Request.Kind == "bundle" {
+			sshCount := 0
+			for _, it := range s.Pending.Request.Items {
+				if it.Kind == "ssh" {
+					sshCount++
+				}
+			}
+			if sshCount == 1 {
+				expected, err := managedSocket(s)
+				matched = err == nil && filepath.Base(expected) == filepath.Base(target)
+			}
+			if !matched {
+				expected, err := managedSocketForIdentity(s, o.Identity)
+				matched = err == nil && filepath.Base(expected) == filepath.Base(target)
+			}
+		}
+		if !matched {
 			continue
 		}
 		if e := validateNativeScope(o, c, s, true); e != nil {
@@ -167,6 +206,22 @@ func validateInheritedNative(ctx context.Context, o vaultOptions, c *device.Clie
 		state, e := c.Status(ctx, s.Pending.Request.ID)
 		if e != nil {
 			return e
+		}
+		auth, _, e := c.Authorization(s.Pending, state)
+		if e != nil {
+			return fmt.Errorf("inherited session %q is no longer active: %w", candidate.Session, e)
+		}
+		if s.Pending.Request.Kind == "bundle" && len(auth.Items) > 0 {
+			found := false
+			for _, it := range auth.Items {
+				if it.Kind == "ssh" && it.IdentityType == "ssh" && it.Identity == o.Identity {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return errors.New("inherited bundle lease does not authorize this SSH identity")
+			}
 		}
 		if _, e = c.RPC(ctx, s.Endpoint, s.Pending, state, "ping", nil); e != nil {
 			return e
